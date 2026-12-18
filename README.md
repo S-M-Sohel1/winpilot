@@ -1,0 +1,71 @@
+# winpilot
+
+Let AI agents see and control Windows apps. winpilot is a small, fast MCP server written in Rust
+that reads windows through Windows UI Automation (the accessibility layer screen readers use)
+and acts on them: pressing buttons and menus by name, and typing.
+
+> **Warning:** winpilot controls your computer. An agent using it can click, type and press
+> buttons in any app you haven't blocked. Watch what it does, and use it at your own risk.
+
+## Status
+
+Early preview (Phase 1 of [PLAN.md](PLAN.md)). Windows 10/11, x64.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `list_windows` | Open windows, front-most first: handle, process, title, position |
+| `read_window` | A window's controls as an indented text outline, each with an id like `e12` |
+| `press` | Press a button, menu item, checkbox, tab, list item or link, by id or name |
+| `type_text` | Type into a window or a specific field, or replace a field's value directly |
+| `focus_window` | Bring a window to the front |
+
+Text first: agents read controls as text, which is fast, cheap in tokens and works with
+text-only models. `press` uses UI Automation patterns and never moves your mouse unless a
+control has no other way to be pressed.
+
+## Safety
+
+- **Esc twice** (quickly, on your real keyboard) stops typing in progress and blocks actions for 5 seconds.
+- **Confirm popup:** pressing a control named Delete, Pay, Send or Submit (or a word starting
+  with them), or typing into a password field, shows a Yes/No popup first. Default is No.
+- **Block list:** apps listed in `blocked_apps` can't be read or controlled. Empty by default.
+- **Action log:** every action is appended to `%LOCALAPPDATA%\winpilot\actions.log`.
+- Windows running as administrator can't be controlled from a normal process.
+
+Settings live in `%APPDATA%\winpilot\config.toml`; see [config.example.toml](config.example.toml).
+
+## Build
+
+Needs Rust (MSVC toolchain) and Visual Studio Build Tools with the C++ tools and a Windows SDK.
+
+```powershell
+cargo build --release -p winpilot-mcp
+```
+
+The server is `target\release\winpilot-mcp.exe`. Copy it somewhere stable before registering it,
+so rebuilding doesn't fight a running copy.
+
+## Use with Claude Code
+
+```powershell
+claude mcp add --scope user winpilot -- "C:\path\to\winpilot-mcp.exe"
+```
+
+## Use with opencode
+
+In `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "mcp": {
+    "winpilot": { "type": "local", "command": ["C:\\path\\to\\winpilot-mcp.exe"], "enabled": true }
+  }
+}
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE). The planned desktop GUI will use Slint under its Royalty-free
+license, which is not MIT; see PLAN.md.

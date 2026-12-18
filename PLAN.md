@@ -1,0 +1,55 @@
+# winpilot plan: Windows control via MCP, then a voice GUI (MIT, open source)
+
+## Ground rules
+- Repo: git, MIT `LICENSE` from day one.
+- Rust workspace: `core` (shared), `winpilot-mcp`, `winpilot-gui`. Generic code only: no personal apps, paths, PINs or keys.
+- Personal settings in a user config file (TOML) outside the repo; repo ships a commented example.
+- Release profile: opt-level 3, LTO, codegen-units 1, strip.
+
+## Phase 0: Setup
+- [x] Rust 1.100.1 (stable-x86_64-pc-windows-msvc) via rustup.
+- [x] VS Build Tools 2026: MSVC 14.51 (`VC.Tools.x86.x64`) + Windows 11 SDK 10.0.26100. Test build with the `windows` crate passed.
+- [x] License check (crates.io, 2026-12-18):
+  - MIT / Apache-2.0 / both: windows, windows-capture, tokio, serde, serde_json, tracing, tracing-subscriber, reqwest, fast_image_resize, image, tray-icon, global-hotkey, keyring, toml, rusqlite, anyhow, schemars.
+  - Apache-2.0 only (keep notices): rmcp, cpal. Unlicense: whisper-rs.
+  - jpeg-encoder adds IJG terms (credit in docs); prefer the `image` crate's own JPEG encoder.
+  - Slint: chosen under **Royalty-free 2.0** (not MIT). Conditions: show the AboutSlint widget in an About dialog reachable from the tray menu, or the Slint badge on the download/release page; no embedded use; don't expose Slint's APIs (no plugin API over it); keep Slint's notices. Forks inherit these terms for Slint. Slint's pricing page lists royalty-free for proprietary apps; confirm with SixtyFPS that an MIT app is fine before release.
+
+## Phase 1: Core + MCP server (first priority)
+- Core on the `windows` crate: UI Automation for windows, controls, text; SendInput fallback; per-window capture via `windows-capture`.
+- Tools: list windows, read controls as text, press by name, type, keys/shortcuts, click x,y, scroll, open/focus/close app, window screenshot (resized JPEG/WebP).
+- Text first; screenshot only when asked. Real mouse/keyboard only when press-by-name fails.
+- Safety: block-list feature with an empty default; Yes/No popup before Delete/Pay/Send/Submit and password fields; Esc twice stops; action log file.
+- MCP via `rmcp` over stdio, `tokio`, `serde`, `tracing`.
+- Register in Claude Code (user scope) and opencode config.
+- Done when: automated tests pass on Notepad, Calculator, Edge, File Explorer, plus 3-5 real tasks from Claude Code and opencode.
+- Progress (2026-12-18):
+  - [x] Workspace: `winpilot-core` (UIA engine on one COM thread) + `winpilot-mcp` (rmcp 3.16, stdio).
+  - [x] Tools: `list_windows`, `read_window`, `press`, `type_text` (keys or `replace` via ValuePattern), `focus_window`.
+  - [x] Safety: block list (empty default), Yes/No popup for confirm words and password fields, Esc twice, action log, config file.
+  - [x] Typing: real key presses on the target's keyboard layout, Unicode packets otherwise; 15 ms/char default (Windows 11 Notepad drops faster input).
+  - [x] Tested: Notepad typing 6/6 exact, Calculator 12×5=60 by button names, WinForms edit + button. Release exe 4.1 MB, ~18 MB RAM, ~0.16 s start.
+  - [x] Installed to `%LOCALAPPDATA%\winpilot\bin`; registered in Claude Code (user scope) and opencode; both connect.
+  - [ ] Hand tests: confirm popup, Esc-twice stop.
+  - [ ] Remaining tools: keys/shortcuts, click x,y, scroll, open app, close window, window screenshot.
+  - [ ] Automated test suite in the repo (throwaway windows only, never the user's).
+  - [ ] Edge and File Explorer tests; 3-5 real tasks.
+
+## Phase 2: Desktop GUI with voice
+- Slint tray app + small floating bar (status, transcript, steps); `tray-icon`, `global-hotkey`.
+- Hold a global hotkey to talk; `cpal` mic capture; any OpenAI-compatible transcription API (Groq default), English + Bangla auto-detect.
+- Planner: any OpenAI-compatible model via `reqwest` streaming; reuses `core` actions and safety.
+- Keys in Windows Credential Manager; light overlay markers before each click/type.
+- Done when: same task set works by voice from the GUI.
+
+## Later
+- Offline Whisper option (`whisper-rs`, small model; no NVIDIA GPU here).
+- Voice into Claude Code (/voice now; Channels needs a dev flag) and opencode (`opencode serve` API); personal use.
+- Drag-and-drop, action recording, MSI installer.
+
+## Open-source prep
+- README with safety notes ("controls your computer, use at your own risk"), setup, MCP config examples, third-party license list.
+- README states that the GUI uses Slint under its Royalty-free license (not MIT), with the Slint badge; generate the third-party list with `cargo about` or `cargo deny`.
+
+## Open items
+- Your 3-5 real tasks for the finish-line tests (else generic Edge/Explorer examples).

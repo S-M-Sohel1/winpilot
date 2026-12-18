@@ -1,0 +1,195 @@
+//! Top-level window listing, lookup and focusing.
+
+use crate::config::norm_process;
+use anyhow::{Result, anyhow};
+use serde::Serialize;
+use std::ffi::c_void;
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
+    ShowWindow, WS_EX_TOOLWINDOW,
+};
+use windows::core::{BOOL, PWSTR};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub process: String,
+    pub pid: u32,
+    pub minimized: bool,
+    pub rect: (i32, i32, i32, i32),
+}
+
+impl WindowInfo {
+    pub fn handle(&self) -> HWND {
+        HWND(self.hwnd as *mut c_void)
+    }
+
+    pub fn summary(&self) -> String {
+        let (x, y, w, h) = self.rect;
+        let state = if self.minimized { " [minimized]".to_string() } else { format!(" at {x},{y} {w}x{h}") };
+        format!("0x{:X} {} \"{}\"{}", self.hwnd, self.process, self.title, state)
+    }
+}
+
+pub fn process_name(pid: u32) -> String {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return format!("pid{pid}");
+        };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        if !ok {
+            return format!("pid{pid}");
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit('\\').next().unwrap_or(&path).to_string()
+    }
+}
+
+fn info(hwnd: HWND) -> Option<WindowInfo> {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4).is_ok()
+            && cloaked != 0
+        {
+            return None;
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        if title.trim().is_empty() {
+            return None;
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOOLWINDOW.0 != 0 {
+            return None;
+        }
+        let minimized = IsIconic(hwnd).as_bool();
+        let mut r = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut r);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        if !minimized && (w <= 1 || h <= 1) {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        Some(WindowInfo {
+            hwnd: hwnd.0 as isize,
+            title,
+            process: process_name(pid),
+            pid,
+            minimized,
+            rect: (r.left, r.top, w, h),
+        })
+    }
+}
+
+unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let out = unsafe { &mut *(lparam.0 as *mut Vec<WindowInfo>) };
+    if let Some(w) = info(hwnd) {
+        out.push(w);
+    }
+    BOOL(1)
+}
+
+/// Visible, titled top-level windows, front-most first.
+pub fn list() -> Vec<WindowInfo> {
+    let mut out: Vec<WindowInfo> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut out as *mut _ as isize));
+    }
+    let me = std::process::id();
+    out.retain(|w| w.pid != me);
+    out
+}
+
+/// Finds a window by `0x` handle, process name (`notepad`, `notepad.exe`) or title text.
+pub fn resolve(spec: &str) -> Result<WindowInfo> {
+    let all = list();
+    let s = spec.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        let h = isize::from_str_radix(hex, 16).map_err(|_| anyhow!("bad window handle {s}"))?;
+        return all
+            .into_iter()
+            .find(|w| w.hwnd == h)
+            .ok_or_else(|| anyhow!("window {s} not found; it may have closed. Call list_windows."));
+    }
+    let proc_key = norm_process(s);
+    let lower = s.to_lowercase();
+    let pick = |cands: Vec<&WindowInfo>| -> Option<WindowInfo> {
+        cands.iter().find(|w| !w.minimized).or(cands.first()).map(|w| (*w).clone())
+    };
+    let by_proc: Vec<_> = all.iter().filter(|w| norm_process(&w.process) == proc_key).collect();
+    if let Some(w) = pick(by_proc) {
+        return Ok(w);
+    }
+    let exact: Vec<_> = all.iter().filter(|w| w.title.to_lowercase() == lower).collect();
+    if let Some(w) = pick(exact) {
+        return Ok(w);
+    }
+    let partial: Vec<_> = all.iter().filter(|w| w.title.to_lowercase().contains(&lower)).collect();
+    pick(partial).ok_or_else(|| anyhow!("no window matches \"{s}\". Call list_windows to see what is open."))
+}
+
+/// Root window of whatever has keyboard focus now.
+pub fn foreground_root() -> isize {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let root = GetAncestor(fg, GA_ROOT);
+        if root.0.is_null() { fg.0 as isize } else { root.0 as isize }
+    }
+}
+
+/// Restores and activates a window. Returns whether it ended up in front.
+pub fn bring_to_front(hwnd: HWND) -> bool {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if foreground_root() == hwnd.0 as isize {
+            return true;
+        }
+        let _ = SetForegroundWindow(hwnd);
+        if wait_front(hwnd) {
+            return true;
+        }
+        // Windows only lets the process that owns the foreground move it; borrow its input queue.
+        let fg_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let me = GetCurrentThreadId();
+        let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(me, fg_thread, false);
+        }
+        wait_front(hwnd)
+    }
+}
+
+fn wait_front(hwnd: HWND) -> bool {
+    for _ in 0..10 {
+        if foreground_root() == hwnd.0 as isize {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}

@@ -1,0 +1,163 @@
+//! UI Automation helpers: reading element properties, walking the tree, acting through patterns.
+
+use anyhow::{Result, anyhow};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::UI::Accessibility::*;
+use windows::core::Interface;
+
+pub struct Node {
+    pub name: String,
+    pub ctype: i32,
+    pub automation_id: String,
+    pub enabled: bool,
+    pub offscreen: bool,
+    pub password: bool,
+    pub rect: RECT,
+}
+
+pub fn node(e: &IUIAutomationElement) -> Result<Node> {
+    unsafe {
+        Ok(Node {
+            name: e.CurrentName().map(|b| b.to_string()).unwrap_or_default(),
+            ctype: e.CurrentControlType()?.0,
+            automation_id: e.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default(),
+            enabled: e.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true),
+            offscreen: e.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false),
+            password: e.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false),
+            rect: e.CurrentBoundingRectangle().unwrap_or_default(),
+        })
+    }
+}
+
+pub fn type_name(id: i32) -> &'static str {
+    const NAMES: [&str; 41] = [
+        "Button", "Calendar", "CheckBox", "ComboBox", "Edit", "Hyperlink", "Image", "ListItem",
+        "List", "Menu", "MenuBar", "MenuItem", "ProgressBar", "RadioButton", "ScrollBar", "Slider",
+        "Spinner", "StatusBar", "Tab", "TabItem", "Text", "ToolBar", "ToolTip", "Tree", "TreeItem",
+        "Custom", "Group", "Thumb", "DataGrid", "DataItem", "Document", "SplitButton", "Window",
+        "Pane", "Header", "HeaderItem", "Table", "TitleBar", "Separator", "SemanticZoom", "AppBar",
+    ];
+    usize::try_from(id - 50000).ok().and_then(|i| NAMES.get(i).copied()).unwrap_or("Control")
+}
+
+/// Control types worth listing even without a name.
+pub fn is_interactive(id: i32) -> bool {
+    matches!(
+        type_name(id),
+        "Button" | "CheckBox" | "ComboBox" | "Edit" | "Hyperlink" | "ListItem" | "MenuItem"
+            | "RadioButton" | "Slider" | "Spinner" | "TabItem" | "TreeItem" | "Document"
+            | "SplitButton" | "DataItem"
+    )
+}
+
+fn has_text_value(id: i32) -> bool {
+    matches!(type_name(id), "Edit" | "Document" | "ComboBox" | "Spinner")
+}
+
+fn pattern<T: Interface>(e: &IUIAutomationElement, id: UIA_PATTERN_ID) -> Option<T> {
+    unsafe { e.GetCurrentPatternAs::<T>(id).ok() }
+}
+
+/// Short text content of an edit/document control, or None.
+pub fn value(e: &IUIAutomationElement, n: &Node, max_chars: usize) -> Option<String> {
+    if n.password || !has_text_value(n.ctype) {
+        return None;
+    }
+    let text = if let Some(v) = pattern::<IUIAutomationValuePattern>(e, UIA_ValuePatternId) {
+        unsafe { v.CurrentValue().ok().map(|b| b.to_string()) }
+    } else if let Some(t) = pattern::<IUIAutomationTextPattern>(e, UIA_TextPatternId) {
+        unsafe { t.DocumentRange().and_then(|r| r.GetText(max_chars as i32 + 1)).ok().map(|b| b.to_string()) }
+    } else {
+        None
+    }?;
+    Some(clip(&text, max_chars))
+}
+
+pub fn clip(s: &str, max_chars: usize) -> String {
+    let flat = s.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\\n");
+    if flat.chars().count() > max_chars {
+        format!("{}…", flat.chars().take(max_chars).collect::<String>())
+    } else {
+        flat
+    }
+}
+
+/// Depth-first walk of the control view. `visit(element, node, depth)` returns whether to descend.
+pub fn walk(
+    walker: &IUIAutomationTreeWalker,
+    root: &IUIAutomationElement,
+    max_nodes: usize,
+    mut visit: impl FnMut(&IUIAutomationElement, &Node, usize) -> bool,
+) -> usize {
+    let mut stack: Vec<(IUIAutomationElement, usize)> = vec![(root.clone(), 0)];
+    let mut seen = 0;
+    while let Some((e, depth)) = stack.pop() {
+        if seen >= max_nodes {
+            break;
+        }
+        seen += 1;
+        let Ok(n) = node(&e) else { continue };
+        if !visit(&e, &n, depth) {
+            continue;
+        }
+        let mut kids = Vec::new();
+        let mut child = unsafe { walker.GetFirstChildElement(&e).ok() };
+        while let Some(c) = child {
+            child = unsafe { walker.GetNextSiblingElement(&c).ok() };
+            kids.push(c);
+            if kids.len() > 2000 {
+                break;
+            }
+        }
+        for c in kids.into_iter().rev() {
+            stack.push((c, depth + 1));
+        }
+    }
+    seen
+}
+
+/// How an element was activated.
+pub enum Pressed {
+    Done(&'static str),
+    NeedsClick,
+}
+
+/// Activates an element through the first pattern it supports, without touching the mouse.
+pub fn press(e: &IUIAutomationElement) -> Result<Pressed> {
+    unsafe {
+        if let Some(p) = pattern::<IUIAutomationInvokePattern>(e, UIA_InvokePatternId) {
+            p.Invoke()?;
+            return Ok(Pressed::Done("invoked"));
+        }
+        if let Some(p) = pattern::<IUIAutomationTogglePattern>(e, UIA_TogglePatternId) {
+            p.Toggle()?;
+            return Ok(Pressed::Done("toggled"));
+        }
+        if let Some(p) = pattern::<IUIAutomationSelectionItemPattern>(e, UIA_SelectionItemPatternId) {
+            p.Select()?;
+            return Ok(Pressed::Done("selected"));
+        }
+        if let Some(p) = pattern::<IUIAutomationExpandCollapsePattern>(e, UIA_ExpandCollapsePatternId) {
+            if p.CurrentExpandCollapseState()? == ExpandCollapseState_Collapsed {
+                p.Expand()?;
+                return Ok(Pressed::Done("expanded"));
+            }
+            p.Collapse()?;
+            return Ok(Pressed::Done("collapsed"));
+        }
+    }
+    Ok(Pressed::NeedsClick)
+}
+
+/// Replaces an element's whole value without the keyboard. Err if it has no writable value.
+pub fn set_value(e: &IUIAutomationElement, text: &str) -> Result<()> {
+    let p = pattern::<IUIAutomationValuePattern>(e, UIA_ValuePatternId)
+        .ok_or_else(|| anyhow!("this control has no settable value; use replace=false to type instead"))?;
+    unsafe {
+        if p.CurrentIsReadOnly()?.as_bool() {
+            return Err(anyhow!("this control is read-only"));
+        }
+        p.SetValue(&windows::core::BSTR::from(text))?;
+    }
+    Ok(())
+}

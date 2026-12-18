@@ -1,0 +1,21 @@
+# winpilot settings. Copy to %APPDATA%\winpilot\config.toml and edit.
+# Every key is optional; these are the defaults.
+
+# Process names winpilot must never read or control (case-insensitive, ".exe" optional).
+# Example: blocked_apps = ["keepass", "mybank.exe"]
+blocked_apps = []
+
+# Pressing a control whose name has a word starting with one of these shows a Yes/No popup first.
+confirm_words = ["delete", "pay", "send", "submit"]
+
+# Show a Yes/No popup before typing into a password field.
+confirm_password_fields = true
+
+# Append every action to %LOCALAPPDATA%\winpilot\actions.log (one JSON object per line).
+log_actions = true
+
+# Most controls read_window lists unless the agent asks for more.
+max_read_items = 400
+
+# Pause after each typed character, in milliseconds. Windows 11 Notepad drops characters below ~15.
+type_delay_ms = 15

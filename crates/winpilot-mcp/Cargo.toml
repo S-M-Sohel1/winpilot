@@ -1,0 +1,17 @@
+[package]
+name = "winpilot-mcp"
+description = "MCP server that lets AI agents see and control Windows apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+winpilot-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rmcp = { version = "3", features = ["server", "transport-io", "macros"] }
+schemars = "1"
