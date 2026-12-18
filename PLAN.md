@@ -57,6 +57,17 @@
   - [ ] Real tasks with a real model and speech key (needs the user's keys).
   - Note: `reqwest` uses native TLS (SChannel) to avoid the cmake/nasm build that rustls' default crypto needs. Planner requests aren't streamed yet.
 
+## Phase 3: Close the gaps, then prove it
+Based on a review of similar projects (CursorTouch Windows-MCP, Terminator, Stormrider, openSkydive, wincrust, winvision-mcp): winpilot's angle is finishing tasks in fewer AI steps, safety the AI can't get around, and Bangla. One item at a time, each tested before the next:
+1. [x] Several steps per call: `run_steps` runs up to 25 actions (plus `wait`), checks every step before running any, stops at the first failure, decline or Esc twice. In MCP and the app's planner. Desktop test + MCP check: 4 actions in one call, ~1.5 s.
+2. [ ] Faster tree reads: UI Automation cache requests for big windows (Explorer, Task Manager); measure before and after.
+3. [ ] Background typing: set text without bringing the window to the front where the app allows it.
+4. [ ] OCR fallback: Windows' built-in OCR to read and click text in apps with poor UI Automation.
+5. [ ] Electron/Chromium apps: full control trees for VS Code, Slack, Teams, Discord, WhatsApp desktop; better web pages in Chrome/Edge.
+6. [ ] Safety attack tests: a scripted hostile agent tries to answer winpilot's popup, inject Esc, reach blocked apps; all must fail.
+7. [ ] Speech hints: open window, app and button names sent as the transcription `prompt`; optional language setting (Auto/Bangla/English). The heard text is shown in the risky-action popup.
+- Later: wait_for + verify after each action; Bangla-English cross-script name matching (needs ~200 spelling pairs and ~30 recorded commands); Bangla typing tests (~30 test strings across Notepad, Word, Chrome); competitor benchmark (~20 tasks).
+
 ## Later
 - Offline Whisper option (`whisper-rs`, small model; no NVIDIA GPU here).
 - Voice into Claude Code (/voice now; Channels needs a dev flag) and opencode (`opencode serve` API); personal use.

@@ -2,6 +2,7 @@
 //! They use the real keyboard and mouse for a few seconds, so they're ignored by default:
 //! `cargo test -p winpilot-core -- --ignored --test-threads=1`
 
+use serde_json::json;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc;
@@ -222,5 +223,55 @@ fn bad_input_gives_clear_errors() {
     assert!(err.contains("read_window"), "{err}");
     let err = e.scroll(win.clone(), Target::default(), "sideways".into(), 1).unwrap_err().to_string();
     assert!(err.contains("direction"), "{err}");
+    e.close_window(win).unwrap();
+}
+
+#[test]
+#[ignore = "drives the real desktop; run with --ignored"]
+fn run_steps_runs_in_order_and_stops_at_the_first_failure() {
+    let tw = spawn_window();
+    let win = format!("0x{:X}", tw.hwnd);
+    let e = Engine::start(Config { log_actions: false, confirm_words: vec![], allow_own_windows: true, ..Config::default() })
+        .unwrap();
+    let outline = e.read_window(win.clone(), None).unwrap();
+    let edit = id_of(&outline, "Edit");
+    let before = CLICKS.load(Ordering::SeqCst);
+
+    // Every step runs, in order, ids from the earlier read still work, and a read at the end sees the result.
+    let out = e.run_steps(&json!({ "steps": [
+        { "tool": "type_text", "args": { "window": win, "id": edit, "text": "abc" } },
+        { "tool": "wait", "args": { "ms": 50 } },
+        { "tool": "press", "args": { "window": win, "name": "Press me" } },
+        { "tool": "press", "args": { "window": win, "name": "Press me" } },
+        { "tool": "read_window", "args": { "window": win } }
+    ]}));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("All 5 steps done."), "{}", out.text);
+    assert_eq!(CLICKS.load(Ordering::SeqCst), before + 2);
+    assert!(out.text.contains(&format!("clicked {}", before + 2)), "{}", out.text);
+    assert!(out.text.contains("value=\"abc\""), "{}", out.text);
+
+    // A failing step stops the run; the step after it doesn't happen.
+    let out = e.run_steps(&json!({ "steps": [
+        { "tool": "press", "args": { "window": win, "name": "Press me" } },
+        { "tool": "press", "args": { "window": win, "name": "No such button" } },
+        { "tool": "press", "args": { "window": win, "name": "Press me" } }
+    ]}));
+    assert!(out.is_error);
+    assert!(out.text.contains("Stopped at step 2 of 3"), "{}", out.text);
+    assert_eq!(CLICKS.load(Ordering::SeqCst), before + 3, "step 3 must not run");
+
+    // Bad steps are refused before anything runs.
+    let out = e.run_steps(&json!({ "steps": [
+        { "tool": "press", "args": { "window": win, "name": "Press me" } },
+        { "tool": "screenshot", "args": { "window": win } }
+    ]}));
+    assert!(out.is_error && out.text.contains("nothing was run"), "{}", out.text);
+    let out = e.run_steps(&json!({ "steps": [{ "tool": "run_steps", "args": {} }] }));
+    assert!(out.is_error && out.text.contains("can't be used"), "{}", out.text);
+    let too_many: Vec<_> = (0..26).map(|_| json!({ "tool": "wait", "args": { "ms": 1 } })).collect();
+    assert!(e.run_steps(&json!({ "steps": too_many })).text.contains("too many steps"));
+    assert_eq!(CLICKS.load(Ordering::SeqCst), before + 3, "refused runs must not press anything");
+
     e.close_window(win).unwrap();
 }

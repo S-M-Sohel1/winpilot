@@ -2,6 +2,7 @@
 //! tools by name with JSON arguments, such as an OpenAI-style function-calling planner.
 
 use crate::engine::{Engine, Target};
+use crate::stop;
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
@@ -39,6 +40,46 @@ fn object(mut props: Value, extra: Value, required: &[&str]) -> Value {
     }
     json!({ "type": "object", "properties": props, "required": required })
 }
+
+/// Most steps one `run_steps` call may hold.
+pub const MAX_STEPS: usize = 25;
+/// Longest single `wait` step.
+const MAX_WAIT_MS: u64 = 10_000;
+/// Tools a step may use: actions and reads, not screenshots or nested runs.
+const STEP_TOOLS: &[&str] = &[
+    "list_windows", "read_window", "press", "type_text", "press_keys", "click", "scroll", "open_app",
+    "close_window", "focus_window", "wait",
+];
+
+/// JSON schema for run_steps, shared by every caller.
+pub fn run_steps_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "steps": {
+                "type": "array",
+                "maxItems": MAX_STEPS,
+                "description": "Actions to run in order. Each is {\"tool\": name, \"args\": {...}} with the same args as that tool. \
+                                Tools: press, type_text, press_keys, click, scroll, open_app, focus_window, close_window, \
+                                list_windows, read_window, and wait ({\"ms\": 500}).",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "tool": { "type": "string", "enum": STEP_TOOLS },
+                        "args": { "type": "object" }
+                    },
+                    "required": ["tool"]
+                }
+            }
+        },
+        "required": ["steps"]
+    })
+}
+
+pub const RUN_STEPS_DESCRIPTION: &str = "Run several actions in one call, in order, to save round trips: e.g. open_app, \
+    wait, type_text, press_keys. Stops at the first step that fails, is declined by the user, or is stopped with \
+    Esc twice; later steps don't run. Ids from the last read_window stay valid, but a read_window step makes new ids, \
+    so put it last. Returns one line per step that ran.";
 
 pub fn definitions() -> Vec<ToolDef> {
     vec![
@@ -120,6 +161,7 @@ pub fn definitions() -> Vec<ToolDef> {
             description: "Bring a window to the front.",
             parameters: object(json!({ "window": window() }), json!({}), &["window"]),
         },
+        ToolDef { name: "run_steps", description: RUN_STEPS_DESCRIPTION, parameters: run_steps_schema() },
         ToolDef {
             name: "screenshot",
             description: "Screenshot one window. Use only when read_window shows too little (images, canvases, custom-drawn apps).",
@@ -177,8 +219,69 @@ impl Engine {
                 Ok(shot) => ToolOutput { text: shot.text, jpeg: Some(shot.jpeg), is_error: false },
                 Err(e) => ToolOutput { text: format!("{e:#}"), jpeg: None, is_error: true },
             },
+            "run_steps" => self.run_steps(args),
+            "wait" => {
+                let ms = opt_u(args, "ms").unwrap_or(500).min(MAX_WAIT_MS);
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                text(Ok(format!("waited {ms} ms")))
+            }
             other => ToolOutput { text: format!("unknown tool \"{other}\""), jpeg: None, is_error: true },
         }
+    }
+
+    /// Runs `args.steps` in order and stops at the first failure, decline or stop.
+    pub fn run_steps(&self, args: &Value) -> ToolOutput {
+        let fail = |t: String| ToolOutput { text: t, jpeg: None, is_error: true };
+        let Some(steps) = args.get("steps").and_then(Value::as_array) else {
+            return fail("missing \"steps\": give a list of {\"tool\": ..., \"args\": {...}}".into());
+        };
+        if steps.is_empty() {
+            return fail("\"steps\" is empty".into());
+        }
+        if steps.len() > MAX_STEPS {
+            return fail(format!("too many steps ({}); at most {MAX_STEPS} per call", steps.len()));
+        }
+        // Check every step before running any, so a typo doesn't leave a task half done.
+        for (i, step) in steps.iter().enumerate() {
+            let name = step.get("tool").and_then(Value::as_str).unwrap_or("");
+            if !STEP_TOOLS.contains(&name) {
+                return fail(format!(
+                    "step {}: \"{name}\" can't be used in run_steps (allowed: {}); nothing was run",
+                    i + 1,
+                    STEP_TOOLS.join(", ")
+                ));
+            }
+            if step.get("args").is_some_and(|a| !a.is_object()) {
+                return fail(format!("step {}: \"args\" must be an object; nothing was run", i + 1));
+            }
+        }
+        let total = steps.len();
+        let mut lines = Vec::with_capacity(total);
+        for (i, step) in steps.iter().enumerate() {
+            let name = step["tool"].as_str().unwrap_or("");
+            let empty = json!({});
+            let step_args = step.get("args").unwrap_or(&empty);
+            if stop::is_stopped() {
+                lines.push(format!("{}. {name}: not run. {}", i + 1, stop::STOPPED_MSG));
+                return fail(lines.join("\n"));
+            }
+            let out = self.call_tool(name, step_args);
+            let first = out.text.trim_end();
+            lines.push(format!("{}. {name}: {first}", i + 1));
+            let declined = out.text.starts_with("The user declined");
+            if out.is_error || declined {
+                let why = if declined { "the user declined it" } else { "it failed" };
+                let rest = total - i - 1;
+                if rest > 0 {
+                    lines.push(format!("Stopped at step {} of {total} because {why}; the {rest} step(s) after it didn't run.", i + 1));
+                } else {
+                    lines.push(format!("Step {} of {total} (the last) {}.", i + 1, if declined { "was declined" } else { "failed" }));
+                }
+                return ToolOutput { text: lines.join("\n"), jpeg: None, is_error: out.is_error };
+            }
+        }
+        lines.push(format!("All {total} steps done."));
+        ToolOutput { text: lines.join("\n"), jpeg: None, is_error: false }
     }
 }
 
@@ -193,7 +296,7 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), defs.len());
-        assert_eq!(defs.len(), 11);
+        assert_eq!(defs.len(), 12);
         for d in &defs {
             assert_eq!(d.parameters["type"], "object", "{}", d.name);
             for r in d.parameters["required"].as_array().unwrap() {

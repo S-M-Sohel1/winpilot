@@ -139,7 +139,7 @@ async fn call(f: impl FnOnce() -> anyhow::Result<String> + Send + 'static) -> Ca
 #[tool_router]
 impl WinPilot {
     fn new(engine: Engine) -> Self {
-        Self { engine, tool_router: Self::tool_router() }
+        Self { engine, tool_router: Self::tool_router() + Self::steps_router() }
     }
 
     #[tool(
@@ -255,12 +255,52 @@ impl WinPilot {
     }
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct Step {
+    /// press, type_text, press_keys, click, scroll, open_app, focus_window, close_window, list_windows,
+    /// read_window, or wait.
+    tool: String,
+    /// The same arguments that tool takes; for wait, {"ms": 500}.
+    #[serde(default)]
+    args: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct RunStepsArgs {
+    /// Actions to run in order (at most 25).
+    steps: Vec<Step>,
+}
+
+#[tool_router(router = steps_router)]
+impl WinPilot {
+    #[tool(
+        description = "Run several actions in one call, in order, to save round trips: e.g. open_app, wait, \
+                       type_text, press_keys. Each step is {\"tool\": name, \"args\": {...}} with that tool's args; \
+                       wait takes {\"ms\": 500}. Stops at the first step that fails, is declined by the user, or \
+                       is stopped with Esc twice. A read_window step makes new ids, so put it last."
+    )]
+    async fn run_steps(&self, Parameters(a): Parameters<RunStepsArgs>) -> CallToolResult {
+        let e = self.engine.clone();
+        let steps: Vec<serde_json::Value> = a
+            .steps
+            .into_iter()
+            .map(|s| serde_json::json!({ "tool": s.tool, "args": s.args.unwrap_or_default() }))
+            .collect();
+        let args = serde_json::json!({ "steps": steps });
+        match tokio::task::spawn_blocking(move || e.run_steps(&args)).await {
+            Ok(out) if out.is_error => CallToolResult::error(vec![ContentBlock::text(out.text)]),
+            Ok(out) => CallToolResult::success(vec![ContentBlock::text(out.text)]),
+            Err(err) => CallToolResult::error(vec![ContentBlock::text(format!("internal error: {err}"))]),
+        }
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for WinPilot {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "winpilot controls Windows apps. Typical flow: list_windows (or open_app), read_window, then press, \
-             type_text or press_keys using ids from the read. Prefer read_window and press; use screenshot and \
+             type_text or press_keys using ids from the read; use run_steps to do several actions in one call. Prefer read_window and press; use screenshot and \
              click with x,y only when the controls can't be read. Read the window again after it changes. \
              If a result says the user stopped or declined, stop and ask the user.",
         )

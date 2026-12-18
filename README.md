@@ -27,6 +27,7 @@ desktop app (Phase 2) works with typed and spoken tasks.
 | `close_window` | Close a window like its X button (the app may ask to save) |
 | `focus_window` | Bring a window to the front |
 | `screenshot` | JPEG of one window, even when covered; shrunk to save tokens |
+| `run_steps` | Up to 25 of the actions above (plus `wait`) in one call; stops at the first failure, decline or Esc twice |
 
 Text first: agents read controls as text, which is fast, cheap in tokens and works with
 text-only models. `press` uses UI Automation patterns and never moves your mouse unless a
