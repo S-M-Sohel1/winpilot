@@ -19,7 +19,13 @@ Early preview (Phase 1 of [PLAN.md](PLAN.md)). Windows 10/11, x64.
 | `read_window` | A window's controls as an indented text outline, each with an id like `e12` |
 | `press` | Press a button, menu item, checkbox, tab, list item or link, by id or name |
 | `type_text` | Type into a window or a specific field, or replace a field's value directly |
+| `press_keys` | Keys and shortcuts: `enter`, `ctrl+s`, `alt+f4`, `ctrl+a delete`, arrows, F-keys |
+| `click` | Real mouse click on a control or on x,y from a screenshot; right and double clicks |
+| `scroll` | Scroll a list, page or document; UI Automation first, mouse wheel otherwise |
+| `open_app` | Open an app by Start-menu name (`Calculator`, `Microsoft Edge`) or program (`notepad.exe`) |
+| `close_window` | Close a window like its X button (the app may ask to save) |
 | `focus_window` | Bring a window to the front |
+| `screenshot` | JPEG of one window, even when covered; shrunk to save tokens |
 
 Text first: agents read controls as text, which is fast, cheap in tokens and works with
 text-only models. `press` uses UI Automation patterns and never moves your mouse unless a
@@ -35,6 +41,16 @@ control has no other way to be pressed.
 - Windows running as administrator can't be controlled from a normal process.
 
 Settings live in `%APPDATA%\winpilot\config.toml`; see [config.example.toml](config.example.toml).
+
+## Tests
+
+```powershell
+cargo test --workspace                                        # unit tests
+cargo test -p winpilot-core -- --ignored --test-threads=1     # desktop tests
+```
+
+The desktop tests open their own throwaway window and drive it with every action. They use the
+real keyboard and mouse for about 10 seconds, so don't type while they run.
 
 ## Build
 

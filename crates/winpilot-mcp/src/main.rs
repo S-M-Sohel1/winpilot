@@ -7,6 +7,7 @@ use rmcp::{
     model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig},
     schemars, tool, tool_handler, tool_router,
 };
+use base64::Engine as _;
 use serde::Deserialize;
 use winpilot_core::{Config, Engine, Target};
 
@@ -52,6 +53,66 @@ struct TypeTextArgs {
     /// false (default): type with the keyboard at the cursor; the window comes to the front.
     #[serde(default)]
     replace: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct PressKeysArgs {
+    /// Window to send keys to (it comes to the front): handle, process name, or title text.
+    window: String,
+    /// Keys or shortcuts, separated by spaces or commas: "enter", "ctrl+s", "ctrl+a delete",
+    /// "alt+f4", "shift+tab", "f5", "down down enter". Use type_text for ordinary text.
+    keys: String,
+    /// Repeat the whole sequence this many times (default 1, max 50).
+    repeat: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ClickArgs {
+    /// Window: a handle like 0x1A2B, a process name, or title text.
+    window: String,
+    /// Control id from read_window (like e12). Prefer press for buttons; click is for things press can't do.
+    id: Option<String>,
+    /// Control name, when you have no id.
+    name: Option<String>,
+    /// Narrows a name search to one control type.
+    control_type: Option<String>,
+    /// X in pixels of this window's latest screenshot (use with y instead of id/name).
+    x: Option<f64>,
+    /// Y in pixels of this window's latest screenshot.
+    y: Option<f64>,
+    /// left (default), right, or middle.
+    button: Option<String>,
+    /// Double-click.
+    #[serde(default)]
+    double: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ScrollArgs {
+    /// Window: a handle like 0x1A2B, a process name, or title text.
+    window: String,
+    /// up, down, left or right.
+    direction: String,
+    /// Steps to scroll (default 3, max 50).
+    amount: Option<u32>,
+    /// Control to scroll (id from read_window). Omit to scroll the window's main scrollable area.
+    id: Option<String>,
+    /// Control name to scroll, when you have no id.
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct OpenAppArgs {
+    /// App name as in the Start menu ("Calculator", "Paint", "Microsoft Edge"), or a program like "notepad.exe".
+    name: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ScreenshotArgs {
+    /// Window: a handle like 0x1A2B, a process name, or title text.
+    window: String,
+    /// Longest side of the image in pixels (default 1280, 200-2560). Smaller is cheaper.
+    max_side: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -128,14 +189,79 @@ impl WinPilot {
         let e = self.engine.clone();
         call(move || e.focus_window(a.window)).await
     }
+
+    #[tool(
+        description = "Press keys or shortcuts in a window: enter, esc, tab, arrows, f1-f24, ctrl+s, alt+f4, \
+                       ctrl+shift+n and so on, in sequence. The window comes to the front first. Outside text \
+                       fields, keys matching a confirm word (like delete) ask the user first."
+    )]
+    async fn press_keys(&self, Parameters(a): Parameters<PressKeysArgs>) -> CallToolResult {
+        let e = self.engine.clone();
+        call(move || e.press_keys(a.window, a.keys, a.repeat.unwrap_or(1))).await
+    }
+
+    #[tool(
+        description = "Click with the real mouse: a control by id/name, or x,y in pixels of the window's latest \
+                       screenshot. Supports right and double clicks. Moves the pointer briefly, then puts it back. \
+                       Prefer press for buttons and menus; use click for canvases, custom-drawn apps and context menus."
+    )]
+    async fn click(&self, Parameters(a): Parameters<ClickArgs>) -> CallToolResult {
+        let e = self.engine.clone();
+        let t = Target { id: a.id, name: a.name, control_type: a.control_type };
+        let point = a.x.zip(a.y);
+        call(move || e.click(a.window, t, point, a.button, a.double)).await
+    }
+
+    #[tool(
+        description = "Scroll a list, page or document up/down/left/right. Uses UI Automation scrolling when \
+                       available, otherwise the mouse wheel. Read the window again afterwards."
+    )]
+    async fn scroll(&self, Parameters(a): Parameters<ScrollArgs>) -> CallToolResult {
+        let e = self.engine.clone();
+        let t = Target { id: a.id, name: a.name, control_type: None };
+        call(move || e.scroll(a.window, t, a.direction, a.amount.unwrap_or(3))).await
+    }
+
+    #[tool(
+        description = "Open an app by its Start-menu name (Calculator, Paint, Microsoft Edge, Settings) or a program \
+                       like notepad.exe. Returns the new window when one appears."
+    )]
+    async fn open_app(&self, Parameters(a): Parameters<OpenAppArgs>) -> CallToolResult {
+        let e = self.engine.clone();
+        call(move || e.open_app(a.name)).await
+    }
+
+    #[tool(description = "Close a window, like clicking its X. The app may ask to save; read_window shows that dialog.")]
+    async fn close_window(&self, Parameters(a): Parameters<FocusWindowArgs>) -> CallToolResult {
+        let e = self.engine.clone();
+        call(move || e.close_window(a.window)).await
+    }
+
+    #[tool(
+        description = "Screenshot one window as a JPEG (works even if it's partly covered). Use when read_window \
+                       shows too little, e.g. custom-drawn apps, images, canvases. Costs more tokens than read_window.",
+        annotations(read_only_hint = true)
+    )]
+    async fn screenshot(&self, Parameters(a): Parameters<ScreenshotArgs>) -> CallToolResult {
+        let e = self.engine.clone();
+        match tokio::task::spawn_blocking(move || e.screenshot(a.window, a.max_side)).await {
+            Ok(Ok(shot)) => CallToolResult::success(vec![
+                ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(&shot.jpeg), "image/jpeg"),
+                ContentBlock::text(shot.text),
+            ]),
+            Ok(Err(err)) => CallToolResult::error(vec![ContentBlock::text(format!("{err:#}"))]),
+            Err(err) => CallToolResult::error(vec![ContentBlock::text(format!("internal error: {err}"))]),
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for WinPilot {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "winpilot controls Windows apps. Typical flow: list_windows, read_window, then press or type_text \
-             using ids from the read. Prefer ids and press over clicks. Read the window again after it changes. \
+            "winpilot controls Windows apps. Typical flow: list_windows (or open_app), read_window, then press, \
+             type_text or press_keys using ids from the read. Prefer read_window and press; use screenshot and \
+             click with x,y only when the controls can't be read. Read the window again after it changes. \
              If a result says the user stopped or declined, stop and ask the user.",
         )
     }

@@ -1,0 +1,226 @@
+//! Desktop tests: drive a throwaway window through every Engine action.
+//! They use the real keyboard and mouse for a few seconds, so they're ignored by default:
+//! `cargo test -p winpilot-core -- --ignored --test-threads=1`
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR, w};
+use winpilot_core::{Config, Engine, Target};
+
+const BUTTON_ID: usize = 101;
+static CLICKS: AtomicU32 = AtomicU32::new(0);
+static LABEL: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_COMMAND if (wp.0 & 0xFFFF) == BUTTON_ID => {
+                let n = CLICKS.fetch_add(1, Ordering::SeqCst) + 1;
+                let text = HSTRING::from(format!("clicked {n}"));
+                let _ = SetWindowTextW(HWND(LABEL.load(Ordering::SeqCst) as *mut c_void), &text);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+struct TestWindow {
+    title: String,
+    hwnd: isize,
+    button: isize,
+}
+
+/// Creates the test window on its own thread with a message loop.
+fn spawn_window() -> TestWindow {
+    let title = format!("winpilot-selftest-{}", std::process::id());
+    let (tx, rx) = mpsc::channel();
+    let t = title.clone();
+    std::thread::spawn(move || unsafe {
+        let inst = GetModuleHandleW(None).unwrap();
+        let class = w!("WinpilotSelfTest");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: inst.into(),
+            lpszClassName: class,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
+            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH((windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as *mut c_void),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let main = CreateWindowExW(
+            WINDOW_EX_STYLE(0), class, &HSTRING::from(t.as_str()), WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            120, 120, 520, 420, None, None, Some(inst.into()), None,
+        )
+        .unwrap();
+        let child = |cls: PCWSTR, text: &str, style: WINDOW_STYLE, x, y, cx, cy, id: usize| {
+            CreateWindowExW(
+                WS_EX_CLIENTEDGE, cls, &HSTRING::from(text), WS_CHILD | WS_VISIBLE | style, x, y, cx, cy,
+                Some(main), Some(HMENU(id as *mut c_void)), Some(inst.into()), None,
+            )
+            .unwrap()
+        };
+        child(w!("STATIC"), "Notes:", WINDOW_STYLE(0), 10, 10, 80, 22, 0);
+        child(w!("EDIT"), "", WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL) as u32) | WS_VSCROLL, 10, 35, 480, 90, 102);
+        let button = child(w!("BUTTON"), "Press me", WINDOW_STYLE(BS_PUSHBUTTON as u32), 10, 135, 120, 30, BUTTON_ID);
+        let label = child(w!("STATIC"), "clicked 0", WINDOW_STYLE(0), 150, 140, 200, 22, 0);
+        LABEL.store(label.0 as isize, Ordering::SeqCst);
+        let list = child(w!("LISTBOX"), "", WINDOW_STYLE(LBS_NOTIFY as u32) | WS_VSCROLL, 10, 175, 480, 180, 103);
+        for i in 0..200 {
+            let item = HSTRING::from(format!("item {i}"));
+            SendMessageW(list, LB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(item.as_ptr() as isize)));
+        }
+        let _ = SetForegroundWindow(main);
+        tx.send((main.0 as isize, button.0 as isize)).unwrap();
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+    let (hwnd, button) = rx.recv_timeout(Duration::from_secs(5)).expect("test window");
+    std::thread::sleep(Duration::from_millis(400));
+    TestWindow { title, hwnd, button }
+}
+
+/// The id of the first listed control whose type and name start with `what`, e.g. `Edit` or
+/// `Button "Press me"`, in a read_window outline.
+fn id_of(outline: &str, what: &str) -> String {
+    let ctype = what;
+    outline
+        .lines()
+        .map(str::trim_start)
+        .find(|l| l.split_once(' ').is_some_and(|(_, rest)| rest.starts_with(what)))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no {ctype} in:\n{outline}"))
+        .to_string()
+}
+
+fn by_id(id: &str) -> Target {
+    Target { id: Some(id.into()), ..Default::default() }
+}
+
+fn by_name(name: &str) -> Target {
+    Target { name: Some(name.into()), ..Default::default() }
+}
+
+#[test]
+#[ignore = "drives the real desktop; run with --ignored"]
+fn every_action_on_a_test_window() {
+    let tw = spawn_window();
+    let win = format!("0x{:X}", tw.hwnd);
+    let config = Config { log_actions: false, confirm_words: vec![], allow_own_windows: true, ..Config::default() };
+    let e = Engine::start(config).expect("engine");
+
+    // list + read
+    let list = e.list_windows(Some(tw.title.clone())).unwrap();
+    assert!(list.contains(&tw.title), "{list}");
+    let outline = e.read_window(win.clone(), None).unwrap();
+    for want in ["Button \"Press me\"", "Text \"clicked 0\"", "Edit", "List"] {
+        assert!(outline.contains(want), "missing {want} in:\n{outline}");
+    }
+    let edit = id_of(&outline, "Edit");
+
+    // type, then select-all + backspace + type again
+    e.type_text(win.clone(), by_id(&edit), "Hello, World! 123".into(), false).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let o = e.read_window(win.clone(), None).unwrap();
+    assert!(o.contains("value=\"Hello, World! 123\""), "{o}");
+    let edit = id_of(&o, "Edit");
+    e.type_text(win.clone(), by_id(&edit), String::new(), false).unwrap(); // focuses the edit
+    // The classic EDIT control has no Ctrl+A; select with Shift+Ctrl+Home instead.
+    e.press_keys(win.clone(), "ctrl+end shift+ctrl+home backspace".into(), 1).unwrap();
+    e.type_text(win.clone(), Target::default(), "abc\ndef".into(), false).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let o = e.read_window(win.clone(), None).unwrap();
+    assert!(o.contains("value=\"abc\\ndef\""), "{o}");
+
+    // replace without the keyboard
+    let edit = id_of(&o, "Edit");
+    e.type_text(win.clone(), by_id(&edit), "replaced".into(), true).unwrap();
+    assert!(e.read_window(win.clone(), None).unwrap().contains("value=\"replaced\""));
+
+    // press by name (no mouse), click by id (mouse), click by screenshot pixels (mouse)
+    e.press(win.clone(), by_name("Press me")).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    let o = e.read_window(win.clone(), None).unwrap();
+    assert!(o.contains("\"clicked 1\""), "{o}");
+    let button = id_of(&o, "Button \"Press me\"");
+    let r = e.click(win.clone(), by_id(&button), None, None, false).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let o = e.read_window(win.clone(), None).unwrap();
+    let mut br = RECT::default();
+    unsafe { GetWindowRect(HWND(tw.button as *mut c_void), &mut br).unwrap() };
+    assert!(o.contains("\"clicked 2\""), "click said: {r}\nbutton rect {br:?}\n{o}");
+
+    let shot = e.screenshot(win.clone(), Some(2560)).unwrap();
+    assert_eq!(&shot.jpeg[..2], &[0xFF, 0xD8], "not a JPEG");
+    let (mut frame, mut br) = (RECT::default(), RECT::default());
+    unsafe {
+        DwmGetWindowAttribute(HWND(tw.hwnd as *mut c_void), DWMWA_EXTENDED_FRAME_BOUNDS, &mut frame as *mut RECT as *mut c_void, 16).unwrap();
+        GetWindowRect(HWND(tw.button as *mut c_void), &mut br).unwrap();
+    }
+    let x = ((br.left + br.right) / 2 - frame.left) as f64;
+    let y = ((br.top + br.bottom) / 2 - frame.top) as f64;
+    e.click(win.clone(), Target::default(), Some((x, y)), None, false).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    let o = e.read_window(win.clone(), None).unwrap();
+    assert!(o.contains("\"clicked 3\""), "{o}");
+
+    // scroll the 200-item list
+    let list_id = id_of(&o, "List");
+    let r = e.scroll(win.clone(), by_id(&list_id), "down".into(), 20).unwrap();
+    assert!(r.contains("scrolled") || r.contains("wheel"), "{r}");
+    if let Some(p) = r.split("now at ").nth(1) {
+        let pct: f64 = p.trim_end_matches(|c: char| !c.is_ascii_digit()).split('%').next().unwrap().parse().unwrap();
+        assert!(pct > 0.0, "{r}");
+    }
+
+    // focus, then close
+    e.focus_window(win.clone()).unwrap();
+    let r = e.close_window(win.clone()).unwrap();
+    assert!(r.starts_with("closed"), "{r}");
+}
+
+#[test]
+#[ignore = "drives the real desktop; run with --ignored"]
+fn blocked_apps_are_refused() {
+    let tw = spawn_window();
+    let me = std::env::current_exe().unwrap();
+    let exe = me.file_name().unwrap().to_string_lossy().to_string();
+    let e = Engine::start(Config { blocked_apps: vec![exe], log_actions: false, allow_own_windows: true, ..Config::default() }).unwrap();
+    let win = format!("0x{:X}", tw.hwnd);
+    let err = e.read_window(win.clone(), None).unwrap_err().to_string();
+    assert!(err.contains("block list"), "{err}");
+    assert!(!e.list_windows(None).unwrap().contains(&tw.title));
+    unsafe {
+        let _ = PostMessageW(Some(HWND(tw.hwnd as *mut c_void)), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+}
+
+#[test]
+#[ignore = "drives the real desktop; run with --ignored"]
+fn bad_input_gives_clear_errors() {
+    let e = Engine::start(Config { log_actions: false, allow_own_windows: true, ..Config::default() }).unwrap();
+    let err = e.read_window("no-such-window-xyz".into(), None).unwrap_err().to_string();
+    assert!(err.contains("list_windows"), "{err}");
+    let tw = spawn_window();
+    let win = format!("0x{:X}", tw.hwnd);
+    let err = e.press_keys(win.clone(), "hyper+x".into(), 1).unwrap_err().to_string();
+    assert!(err.contains("unknown modifier"), "{err}");
+    let err = e.press(win.clone(), by_id("e999")).unwrap_err().to_string();
+    assert!(err.contains("read_window"), "{err}");
+    let err = e.scroll(win.clone(), Target::default(), "sideways".into(), 1).unwrap_err().to_string();
+    assert!(err.contains("direction"), "{err}");
+    e.close_window(win).unwrap();
+}

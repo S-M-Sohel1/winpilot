@@ -11,7 +11,7 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
+    BringWindowToTop, EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
     GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
     ShowWindow, WS_EX_TOOLWINDOW,
@@ -91,15 +91,46 @@ fn info(hwnd: HWND) -> Option<WindowInfo> {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let mut process = process_name(pid);
+        if process.eq_ignore_ascii_case("ApplicationFrameHost.exe")
+            && let Some(app_pid) = hosted_app(hwnd, pid)
+        {
+            // Store apps live in a child window of another process; name the app, not the frame.
+            pid = app_pid;
+            process = process_name(app_pid);
+        }
         Some(WindowInfo {
             hwnd: hwnd.0 as isize,
             title,
-            process: process_name(pid),
+            process,
             pid,
             minimized,
             rect: (r.left, r.top, w, h),
         })
     }
+}
+
+/// For a Store app frame window, the process id of the app inside it.
+fn hosted_app(frame: HWND, frame_pid: u32) -> Option<u32> {
+    struct Search {
+        frame_pid: u32,
+        found: Option<u32>,
+    }
+    unsafe extern "system" fn child(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let s = unsafe { &mut *(lparam.0 as *mut Search) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != 0 && pid != s.frame_pid {
+            s.found = Some(pid);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut s = Search { frame_pid, found: None };
+    unsafe {
+        let _ = EnumChildWindows(Some(frame), Some(child), LPARAM(&mut s as *mut Search as isize));
+    }
+    s.found
 }
 
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -110,20 +141,22 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-/// Visible, titled top-level windows, front-most first.
-pub fn list() -> Vec<WindowInfo> {
+/// Visible, titled top-level windows, front-most first; this process's own windows only if `include_own`.
+pub fn list(include_own: bool) -> Vec<WindowInfo> {
     let mut out: Vec<WindowInfo> = Vec::new();
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut out as *mut _ as isize));
     }
-    let me = std::process::id();
-    out.retain(|w| w.pid != me);
+    if !include_own {
+        let me = std::process::id();
+        out.retain(|w| w.pid != me);
+    }
     out
 }
 
 /// Finds a window by `0x` handle, process name (`notepad`, `notepad.exe`) or title text.
-pub fn resolve(spec: &str) -> Result<WindowInfo> {
-    let all = list();
+pub fn resolve(spec: &str, include_own: bool) -> Result<WindowInfo> {
+    let all = list(include_own);
     let s = spec.trim();
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         let h = isize::from_str_radix(hex, 16).map_err(|_| anyhow!("bad window handle {s}"))?;

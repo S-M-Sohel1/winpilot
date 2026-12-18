@@ -3,13 +3,16 @@
 //! All UI Automation work runs on one dedicated COM thread owned by [`Engine`].
 //! Callers use its blocking methods; each returns compact text meant for an AI agent.
 
+mod apps;
+mod capture;
 pub mod config;
 mod engine;
 mod input;
+mod keys;
 mod log;
 mod stop;
 mod uia;
 mod win;
 
 pub use config::Config;
-pub use engine::{Engine, Target};
+pub use engine::{Engine, Screenshot, Target};

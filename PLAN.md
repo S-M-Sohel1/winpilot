@@ -30,10 +30,14 @@
   - [x] Typing: real key presses on the target's keyboard layout, Unicode packets otherwise; 15 ms/char default (Windows 11 Notepad drops faster input).
   - [x] Tested: Notepad typing 6/6 exact, Calculator 12×5=60 by button names, WinForms edit + button. Release exe 4.1 MB, ~18 MB RAM, ~0.16 s start.
   - [x] Installed to `%LOCALAPPDATA%\winpilot\bin`; registered in Claude Code (user scope) and opencode; both connect.
-  - [ ] Hand tests: confirm popup, Esc-twice stop.
-  - [ ] Remaining tools: keys/shortcuts, click x,y, scroll, open app, close window, window screenshot.
-  - [ ] Automated test suite in the repo (throwaway windows only, never the user's).
-  - [ ] Edge and File Explorer tests; 3-5 real tasks.
+  - [x] More tools: `press_keys`, `click` (id or screenshot x,y; right/double), `scroll` (ScrollPattern, wheel fallback), `open_app` (Start-menu AppsFolder, classic and Store apps), `close_window`, `screenshot` (PrintWindow, cropped, JPEG).
+  - [x] Store apps report their real process (CalculatorApp.exe, not ApplicationFrameHost.exe).
+  - [x] Desktop test suite (`crates/winpilot-core/tests/desktop.rs`, `--ignored`): own Win32 window, every action, block list, error messages. 3/3 passing, 3 runs in a row.
+  - [x] Real apps: Calculator (open by name, keys 12*5=60, screenshot, close), Edge (new window, read, screenshot, close).
+  - [x] File Explorer: open_app reuses the existing window (no new window or tab is guaranteed), now reported as such.
+  - [ ] Hand tests with the user: confirm popup, Esc-twice stop.
+  - [ ] 3-5 real tasks from Claude Code and opencode.
+  - Note: screenshots use PrintWindow instead of windows-capture (no extra dependency, no yellow border, works for covered windows).
 
 ## Phase 2: Desktop GUI with voice
 - Slint tray app + small floating bar (status, transcript, steps); `tray-icon`, `global-hotkey`.

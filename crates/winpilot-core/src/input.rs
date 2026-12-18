@@ -5,14 +5,17 @@ use std::mem::size_of;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEINPUT, MapVirtualKeyExW, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_RETURN,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    MapVirtualKeyExW, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_RETURN,
     VK_SHIFT, VK_TAB, VkKeyScanExW,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
 /// Tags our own injected events.
-const MARK: usize = 0x5750_4C54;
+pub(crate) const MARK: usize = 0x5750_4C54;
 
 fn key(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
@@ -23,7 +26,7 @@ fn key(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-fn send(inputs: &[INPUT]) -> Result<()> {
+pub(crate) fn send(inputs: &[INPUT]) -> Result<()> {
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
         bail!("Windows blocked the input (an elevated window or a secure desktop may be in front)");
@@ -141,23 +144,79 @@ pub fn type_text(
     Ok(())
 }
 
-/// Left-clicks at screen coordinates (physical pixels), then puts the pointer back.
-pub fn click(x: i32, y: i32) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+}
+
+impl Button {
+    pub fn parse(s: Option<&str>) -> anyhow::Result<Self> {
+        match s.map(|s| s.trim().to_lowercase()).as_deref() {
+            None | Some("") | Some("left") => Ok(Self::Left),
+            Some("right") => Ok(Self::Right),
+            Some("middle") => Ok(Self::Middle),
+            Some(o) => bail!("unknown button \"{o}\"; use left, right or middle"),
+        }
+    }
+}
+
+fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: MARK },
+        },
+    }
+}
+
+/// Moves the pointer to (x, y), runs `f`, then puts the pointer back where the user left it.
+fn at_point(x: i32, y: i32, f: impl FnOnce() -> Result<()>) -> Result<()> {
     unsafe {
         let mut old = POINT::default();
         let had_old = GetCursorPos(&mut old).is_ok();
         SetCursorPos(x, y)?;
-        let m = |flags| INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: MARK },
-            },
-        };
-        let r = send(&[m(MOUSEEVENTF_LEFTDOWN), m(MOUSEEVENTF_LEFTUP)]);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let r = f();
         std::thread::sleep(std::time::Duration::from_millis(30));
         if had_old {
             let _ = SetCursorPos(old.x, old.y);
         }
         r
     }
+}
+
+/// Clicks at screen coordinates (physical pixels), once or twice.
+pub fn click(x: i32, y: i32, button: Button, double: bool) -> Result<()> {
+    let (down, up) = match button {
+        Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    };
+    at_point(x, y, || {
+        send(&[mouse(down, 0), mouse(up, 0)])?;
+        if double {
+            let gap = (unsafe { GetDoubleClickTime() } / 4).clamp(20, 120);
+            std::thread::sleep(std::time::Duration::from_millis(gap as u64));
+            send(&[mouse(down, 0), mouse(up, 0)])?;
+        }
+        Ok(())
+    })
+}
+
+/// Turns the mouse wheel at screen coordinates. Positive `notches` scroll down/right.
+pub fn wheel(x: i32, y: i32, notches: i32, horizontal: bool) -> Result<()> {
+    at_point(x, y, || {
+        for _ in 0..notches.unsigned_abs() {
+            let (flags, delta) = if horizontal {
+                (MOUSEEVENTF_HWHEEL, 120 * notches.signum())
+            } else {
+                (MOUSEEVENTF_WHEEL, -120 * notches.signum())
+            };
+            send(&[mouse(flags, delta)])?;
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        Ok(())
+    })
 }

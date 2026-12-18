@@ -19,6 +19,10 @@ pub struct Config {
     /// Pause after each typed character, in milliseconds. Some apps (Windows 11 Notepad) drop
     /// characters that arrive faster. Env var `WINPILOT_TYPE_DELAY_MS` overrides it.
     pub type_delay_ms: u64,
+    /// Let winpilot see its own process's windows. Off normally, so an agent can't answer
+    /// winpilot's own confirm popups. Tests turn it on; it can't be set from the config file.
+    #[serde(skip)]
+    pub allow_own_windows: bool,
 }
 
 impl Default for Config {
@@ -30,6 +34,7 @@ impl Default for Config {
             log_actions: true,
             max_read_items: 400,
             type_delay_ms: 15,
+            allow_own_windows: false,
         }
     }
 }

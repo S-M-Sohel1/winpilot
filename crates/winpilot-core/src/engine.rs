@@ -3,17 +3,23 @@
 use crate::config::Config;
 use crate::uia::{self, Pressed};
 use crate::win::{self, WindowInfo};
-use crate::{input, log, stop};
+use crate::{apps, capture, keys, input, log, stop};
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::json;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
-use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker};
+use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationScrollPattern, IUIAutomationTreeWalker,
+    IUIAutomationWindowPattern, ScrollAmount, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
+    ScrollAmount_SmallIncrement, UIA_ScrollPatternId, UIA_WindowPatternId,
+};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowThreadProcessId, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    GA_ROOT, GetAncestor, GetWindowThreadProcessId, IDYES, MB_DEFBUTTON2, PostMessageW, WM_CLOSE, WindowFromPoint, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
 };
 use windows::core::HSTRING;
 
@@ -105,6 +111,42 @@ impl Engine {
     pub fn focus_window(&self, window: String) -> Result<String> {
         self.run(move |c| c.focus_window(&window))
     }
+
+    /// Presses keys or shortcuts like `ctrl+s`, `alt+f4`, `ctrl+a delete`, `repeat` times.
+    pub fn press_keys(&self, window: String, keys: String, repeat: u32) -> Result<String> {
+        self.run(move |c| c.press_keys(&window, &keys, repeat))
+    }
+
+    /// Clicks a control (by id/name) or a point given in the last screenshot's pixels.
+    pub fn click(&self, window: String, target: Target, point: Option<(f64, f64)>, button: Option<String>, double: bool) -> Result<String> {
+        self.run(move |c| c.click(&window, &target, point, button.as_deref(), double))
+    }
+
+    /// Scrolls a control (or the window's main scrollable area) up/down/left/right by `amount` steps.
+    pub fn scroll(&self, window: String, target: Target, direction: String, amount: u32) -> Result<String> {
+        self.run(move |c| c.scroll(&window, &target, &direction, amount))
+    }
+
+    /// Opens an app by Start-menu name (Calculator, Paint) or program (notepad.exe).
+    pub fn open_app(&self, name: String) -> Result<String> {
+        self.run(move |c| c.open_app(&name))
+    }
+
+    /// Asks a window to close, like clicking its X. The app may ask to save first.
+    pub fn close_window(&self, window: String) -> Result<String> {
+        self.run(move |c| c.close_window(&window))
+    }
+
+    /// A JPEG of one window, longest side at most `max_side` pixels.
+    pub fn screenshot(&self, window: String, max_side: Option<u32>) -> Result<Screenshot> {
+        self.run(move |c| c.screenshot(&window, max_side))
+    }
+}
+
+/// A window screenshot ready to hand to a model.
+pub struct Screenshot {
+    pub jpeg: Vec<u8>,
+    pub text: String,
 }
 
 pub struct Ctx {
@@ -113,6 +155,8 @@ pub struct Ctx {
     config: Config,
     cache_hwnd: isize,
     cache: Vec<IUIAutomationElement>,
+    /// Per window: screen origin and scale of its last screenshot, to map click coordinates.
+    shots: HashMap<isize, ((i32, i32), f64)>,
 }
 
 const MAX_WALK: usize = 5000;
@@ -121,7 +165,7 @@ impl Ctx {
     fn new(config: Config) -> Result<Self> {
         let auto: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
         let walker = unsafe { auto.ControlViewWalker()? };
-        Ok(Self { auto, walker, config, cache_hwnd: 0, cache: Vec::new() })
+        Ok(Self { auto, walker, config, cache_hwnd: 0, cache: Vec::new(), shots: HashMap::new() })
     }
 
     fn log(&self, action: &str, detail: serde_json::Value) {
@@ -130,7 +174,7 @@ impl Ctx {
 
     /// Resolves a window and refuses blocked ones.
     fn window(&self, spec: &str) -> Result<WindowInfo> {
-        let w = win::resolve(spec)?;
+        let w = win::resolve(spec, self.config.allow_own_windows)?;
         if self.config.is_blocked(&w.process) {
             bail!("{} is on the user's block list; winpilot will not read or control it", w.process);
         }
@@ -159,7 +203,7 @@ impl Ctx {
     fn list_windows(&self, filter: Option<&str>) -> Result<String> {
         let f = filter.map(str::to_lowercase);
         let mut out = String::new();
-        for w in win::list() {
+        for w in win::list(self.config.allow_own_windows) {
             if self.config.is_blocked(&w.process) {
                 continue;
             }
@@ -316,7 +360,7 @@ impl Ctx {
                 if r.right <= r.left || r.bottom <= r.top {
                     bail!("{label} has no press action and no on-screen position");
                 }
-                input::click((r.left + r.right) / 2, (r.top + r.bottom) / 2)?;
+                input::click((r.left + r.right) / 2, (r.top + r.bottom) / 2, input::Button::Left, false)?;
                 "clicked with the mouse".to_string()
             }
         };
@@ -391,5 +435,260 @@ impl Ctx {
         let ok = win::bring_to_front(w.handle());
         self.log("focus", json!({ "window": w.summary(), "ok": ok }));
         if ok { Ok(format!("{} is in front", w.summary())) } else { bail!("Windows refused to bring {} to the front", w.process) }
+    }
+
+    /// Asks the user before an action on a risky-named target. Ok(None) = go ahead.
+    fn confirm_risky(&self, w: &WindowInfo, label: &str, name: &str, what: &str) -> Option<String> {
+        let word = self.config.risky_word(name)?;
+        let ok = self.confirm(&format!(
+            "An AI agent wants to {what} {label} in {} (\"{}\").\n\nThis matches the confirm word \"{word}\". Allow it?",
+            w.process, w.title
+        ));
+        self.log("confirm", json!({ "window": w.summary(), "target": label, "allowed": ok }));
+        if ok { None } else { Some(format!("The user declined: {what} {label}. Don't retry unless they ask.")) }
+    }
+
+    fn front(&self, w: &WindowInfo) -> Result<()> {
+        if !win::bring_to_front(w.handle()) {
+            bail!("couldn't bring {} to the front; ask the user to click it", w.process);
+        }
+        Ok(())
+    }
+
+    fn press_keys(&mut self, spec: &str, keys_spec: &str, repeat: u32) -> Result<String> {
+        self.check_not_stopped()?;
+        let combos = keys::parse(keys_spec)?;
+        let repeat = repeat.clamp(1, 50);
+        let w = self.window(spec)?;
+        self.front(&w)?;
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        // Delete etc. in a text field is editing; elsewhere (a file list) it may destroy something.
+        let in_text = unsafe { self.auto.GetFocusedElement() }
+            .ok()
+            .and_then(|f| uia::node(&f).ok())
+            .is_some_and(|n| matches!(uia::type_name(n.ctype), "Edit" | "Document"));
+        if !in_text {
+            for c in &combos {
+                if let Some(msg) = self.confirm_risky(&w, &format!("the key {}", c.name), &c.name, "press") {
+                    return Ok(msg);
+                }
+            }
+            self.front(&w)?;
+        }
+        let gap = self.config.type_delay_ms.max(20);
+        for _ in 0..repeat {
+            for c in &combos {
+                self.check_not_stopped()?;
+                if win::foreground_root() != w.hwnd {
+                    bail!("focus moved to another window, so the keys stopped before {}", c.name);
+                }
+                keys::send(c, gap)?;
+            }
+        }
+        let names: Vec<&str> = combos.iter().map(|c| c.name.as_str()).collect();
+        let times = if repeat > 1 { format!(" ×{repeat}") } else { String::new() };
+        self.log("keys", json!({ "window": w.summary(), "keys": names, "repeat": repeat }));
+        Ok(format!("pressed {}{times} in {}", names.join(" "), w.process))
+    }
+
+    fn click(&mut self, spec: &str, t: &Target, point: Option<(f64, f64)>, button: Option<&str>, double: bool) -> Result<String> {
+        self.check_not_stopped()?;
+        let button = input::Button::parse(button)?;
+        let w = self.window(spec)?;
+        let elem = if t.is_empty() { None } else { Some(self.find(&w, t)?) };
+        if elem.is_none() && point.is_none() {
+            bail!("give an id or name, or x and y from a screenshot");
+        }
+        self.front(&w)?;
+        let (sx, sy) = match (&elem, point) {
+            (Some(e), _) => {
+                let r = uia::node(e)?.rect;
+                if r.right <= r.left || r.bottom <= r.top {
+                    bail!("that control has no on-screen position");
+                }
+                ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+            }
+            (None, Some((x, y))) => {
+                let f = capture::frame(w.handle());
+                let (origin, scale) = self.shots.get(&w.hwnd).copied().unwrap_or(((f.left, f.top), 1.0));
+                let p = (origin.0 + (x / scale).round() as i32, origin.1 + (y / scale).round() as i32);
+                if p.0 < f.left || p.0 >= f.right || p.1 < f.top || p.1 >= f.bottom {
+                    bail!("({x}, {y}) is outside the window; use coordinates from its latest screenshot");
+                }
+                p
+            }
+            _ => unreachable!(),
+        };
+        let pt = POINT { x: sx, y: sy };
+        let top = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) };
+        if top.0 as isize != w.hwnd {
+            bail!("another window covers that point; it wasn't clicked");
+        }
+        let hit = match &elem {
+            Some(e) => Some(e.clone()),
+            None => unsafe { self.auto.ElementFromPoint(pt) }.ok(),
+        };
+        let (label, name) = match hit.as_ref().and_then(|e| uia::node(e).ok()) {
+            Some(n) => (format!("{} \"{}\"", uia::type_name(n.ctype), n.name.trim()), n.name),
+            None => (format!("the point {sx},{sy}"), String::new()),
+        };
+        if let Some(msg) = self.confirm_risky(&w, &label, &name, "click") {
+            return Ok(msg);
+        }
+        self.front(&w)?;
+        self.check_not_stopped()?;
+        input::click(sx, sy, button, double)?;
+        let kind = format!("{}{}", if double { "double-" } else { "" }, match button {
+            input::Button::Left => "clicked",
+            input::Button::Right => "right-clicked",
+            input::Button::Middle => "middle-clicked",
+        });
+        self.log("click", json!({ "window": w.summary(), "target": label, "x": sx, "y": sy, "kind": kind }));
+        Ok(format!("{kind} {label} in {}", w.process))
+    }
+
+    fn scrollable(&self, start: &IUIAutomationElement, horizontal: bool) -> Option<(IUIAutomationElement, IUIAutomationScrollPattern)> {
+        let ok = |e: &IUIAutomationElement| -> Option<IUIAutomationScrollPattern> {
+            let p: IUIAutomationScrollPattern = unsafe { e.GetCurrentPatternAs(UIA_ScrollPatternId) }.ok()?;
+            let can = unsafe { if horizontal { p.CurrentHorizontallyScrollable() } else { p.CurrentVerticallyScrollable() } };
+            can.ok().filter(|b| b.as_bool()).map(|_| p)
+        };
+        // The element itself, then its ancestors.
+        let mut cur = Some(start.clone());
+        while let Some(e) = cur {
+            if let Some(p) = ok(&e) {
+                return Some((e, p));
+            }
+            cur = unsafe { self.walker.GetParentElement(&e) }.ok();
+        }
+        // Otherwise the first scrollable descendant.
+        let mut found = None;
+        uia::walk(&self.walker, start, 2000, |e, n, depth| {
+            if found.is_some() || (depth > 0 && n.offscreen) {
+                return false;
+            }
+            if let Some(p) = ok(e) {
+                found = Some((e.clone(), p));
+                return false;
+            }
+            true
+        });
+        found
+    }
+
+    fn scroll(&mut self, spec: &str, t: &Target, direction: &str, amount: u32) -> Result<String> {
+        self.check_not_stopped()?;
+        let (horizontal, forward) = match direction.trim().to_lowercase().as_str() {
+            "down" => (false, true),
+            "up" => (false, false),
+            "right" => (true, true),
+            "left" => (true, false),
+            o => bail!("unknown direction \"{o}\"; use up, down, left or right"),
+        };
+        let amount = amount.clamp(1, 50);
+        let w = self.window(spec)?;
+        let start = if t.is_empty() { self.root(&w)? } else { self.find(&w, t)? };
+        if let Some((e, p)) = self.scrollable(&start, horizontal) {
+            let step: ScrollAmount = if forward { ScrollAmount_SmallIncrement } else { ScrollAmount_SmallDecrement };
+            let (h, v) = if horizontal { (step, ScrollAmount_NoAmount) } else { (ScrollAmount_NoAmount, step) };
+            for _ in 0..amount {
+                self.check_not_stopped()?;
+                unsafe { p.Scroll(h, v) }?;
+            }
+            let pct = unsafe { if horizontal { p.CurrentHorizontalScrollPercent() } else { p.CurrentVerticalScrollPercent() } }.unwrap_or(-1.0);
+            let n = uia::node(&e)?;
+            let label = format!("{} \"{}\"", uia::type_name(n.ctype), n.name.trim());
+            self.log("scroll", json!({ "window": w.summary(), "target": label, "direction": direction, "amount": amount }));
+            let pos = if pct >= 0.0 { format!(", now at {pct:.0}%") } else { String::new() };
+            return Ok(format!("scrolled {label} {direction} by {amount}{pos}; read the window again to see what's visible"));
+        }
+        // No scroll pattern: turn the mouse wheel over the target.
+        self.front(&w)?;
+        let r = uia::node(&start)?.rect;
+        let r = if r.right > r.left && r.bottom > r.top { r } else { capture::frame(w.handle()) };
+        let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        input::wheel(cx, cy, if forward { amount as i32 } else { -(amount as i32) }, horizontal)?;
+        self.log("scroll", json!({ "window": w.summary(), "wheel": true, "direction": direction, "amount": amount }));
+        Ok(format!("turned the mouse wheel {direction} {amount} notches over {}; read the window again to check", w.process))
+    }
+
+    fn open_app(&mut self, name: &str) -> Result<String> {
+        self.check_not_stopped()?;
+        if self.config.is_blocked(name) {
+            bail!("{name} is on the user's block list");
+        }
+        let own = self.config.allow_own_windows;
+        let before: HashSet<isize> = win::list(own).iter().map(|w| w.hwnd).collect();
+        let fg_before = win::foreground_root();
+        let opened = apps::open(name)?;
+        self.log("open_app", json!({ "query": name, "opened": opened }));
+        let start = stop::now_ms();
+        while stop::now_ms() < start + 8_000 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let now = win::list(own);
+            if let Some(w) = now.iter().find(|w| !before.contains(&w.hwnd)) {
+                // Give Store apps a moment to attach, so the window shows the app's own process.
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let w = win::resolve(&format!("0x{:X}", w.hwnd), own).unwrap_or_else(|_| w.clone());
+                if self.config.is_blocked(&w.process) {
+                    bail!("opened {opened}, but {} is on the user's block list", w.process);
+                }
+                return Ok(format!("opened {opened}: {}", w.summary()));
+            }
+            // Some apps (File Explorer, Windows 11 Notepad) reuse a window that already exists.
+            let fg = win::foreground_root();
+            if stop::now_ms() > start + 1_500
+                && fg != fg_before
+                && let Some(w) = now.iter().find(|w| w.hwnd == fg)
+            {
+                return Ok(format!(
+                    "Windows brought an existing window to the front instead of opening a new one: {}. It may \
+                     have added a tab there, or just shown the window; read_window to see which. Don't close \
+                     tabs you didn't open.",
+                    w.summary()
+                ));
+            }
+        }
+        Ok(format!(
+            "asked Windows to open {opened}, but no new window appeared within 8 s; it may still be starting. Call list_windows."
+        ))
+    }
+
+    fn close_window(&mut self, spec: &str) -> Result<String> {
+        self.check_not_stopped()?;
+        let w = self.window(spec)?;
+        let via_uia = self
+            .root(&w)
+            .ok()
+            .and_then(|r| unsafe { r.GetCurrentPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId) }.ok())
+            .is_some_and(|p| unsafe { p.Close() }.is_ok());
+        if !via_uia {
+            unsafe { PostMessageW(Some(w.handle()), WM_CLOSE, WPARAM(0), LPARAM(0)) }?;
+        }
+        self.log("close", json!({ "window": w.summary() }));
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(125));
+            if !win::list(self.config.allow_own_windows).iter().any(|x| x.hwnd == w.hwnd) {
+                return Ok(format!("closed {}", w.summary()));
+            }
+        }
+        Ok(format!(
+            "asked {} to close, but it's still open; it may be asking to save. Call list_windows or read_window.",
+            w.summary()
+        ))
+    }
+
+    fn screenshot(&mut self, spec: &str, max_side: Option<u32>) -> Result<Screenshot> {
+        let w = self.window(spec)?;
+        let shot = capture::capture(w.handle(), max_side.unwrap_or(1280).clamp(200, 2560), 70)?;
+        self.shots.insert(w.hwnd, (shot.origin, shot.scale));
+        self.log("screenshot", json!({ "window": w.summary(), "w": shot.width, "h": shot.height }));
+        Ok(Screenshot {
+            text: format!(
+                "{} screenshot {}x{} px. To click something in it, call click with this window and x,y in these image pixels.",
+                w.summary(), shot.width, shot.height
+            ),
+            jpeg: shot.jpeg,
+        })
     }
 }
