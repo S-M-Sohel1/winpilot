@@ -35,7 +35,7 @@
   - [x] Desktop test suite (`crates/winpilot-core/tests/desktop.rs`, `--ignored`): own Win32 window, every action, block list, error messages. 3/3 passing, 3 runs in a row.
   - [x] Real apps: Calculator (open by name, keys 12*5=60, screenshot, close), Edge (new window, read, screenshot, close).
   - [x] File Explorer: open_app reuses the existing window (no new window or tab is guaranteed), now reported as such.
-  - [ ] Hand tests with the user: confirm popup, Esc-twice stop.
+  - [x] Hand tests with the user: confirm popup (No blocks, Yes allows, both logged); Esc twice stops typing, blocks actions for 5 s, then works again.
   - [ ] 3-5 real tasks from Claude Code and opencode.
   - Note: screenshots use PrintWindow instead of windows-capture (no extra dependency, no yellow border, works for covered windows).
 
