@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/winpilot-core", "crates/winpilot-mcp"]
+members = ["crates/winpilot-core", "crates/winpilot-gui", "crates/winpilot-mcp"]
 
 [workspace.package]
 version = "0.1.0"

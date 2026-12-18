@@ -9,6 +9,7 @@
 ## Phase 0: Setup
 - [x] Rust 1.100.1 (stable-x86_64-pc-windows-msvc) via rustup.
 - [x] VS Build Tools 2026: MSVC 14.51 (`VC.Tools.x86.x64`) + Windows 11 SDK 10.0.26100. Test build with the `windows` crate passed.
+- Disk: a full debug + release build of the workspace takes about 7 GB in `target`.
 - [x] License check (crates.io, 2026-12-18):
   - MIT / Apache-2.0 / both: windows, windows-capture, tokio, serde, serde_json, tracing, tracing-subscriber, reqwest, fast_image_resize, image, tray-icon, global-hotkey, keyring, toml, rusqlite, anyhow, schemars.
   - Apache-2.0 only (keep notices): rmcp, cpal. Unlicense: whisper-rs.
@@ -40,11 +41,21 @@
   - Note: screenshots use PrintWindow instead of windows-capture (no extra dependency, no yellow border, works for covered windows).
 
 ## Phase 2: Desktop GUI with voice
-- Slint tray app + small floating bar (status, transcript, steps); `tray-icon`, `global-hotkey`.
+- Slint tray app + small floating bar (status, transcript, steps); `tray-icon`, a low-level hook for hold-to-talk.
 - Hold a global hotkey to talk; `cpal` mic capture; any OpenAI-compatible transcription API (Groq default), English + Bangla auto-detect.
 - Planner: any OpenAI-compatible model via `reqwest` streaming; reuses `core` actions and safety.
 - Keys in Windows Credential Manager; light overlay markers before each click/type.
 - Done when: same task set works by voice from the GUI.
+- Progress (2026-12-18):
+  - [x] `winpilot-gui` crate: Slint (winit + software renderer), tray icon and menu (Show / Settings / About / Quit), one copy at a time.
+  - [x] Floating bar: frameless, always on top, draggable; task box, Go/Stop, status line, step log. Settings window; About window with the AboutSlint badge.
+  - [x] Settings in `%APPDATA%\winpilot\gui.toml`; API keys in Credential Manager (env vars override).
+  - [x] Planner: OpenAI-compatible chat completions with tool calling; tool list shared with MCP via `winpilot_core::tools`; old tool output trimmed, only the newest screenshot kept; stops on Esc twice, a declined popup, Stop, or max steps.
+  - [x] Voice: hold-to-talk key (LL hook; ignores taps under 350 ms and shortcuts), `cpal` mic capture, 16 kHz mono WAV, multipart POST to `/audio/transcriptions`.
+  - [x] Tested against a local fake API: typed task and spoken task (real mic, F24 as the key) both drive a test window to the right result; settings save and bad-hotkey message; About window. Release exe 17 MB, ~34 MB RAM idle.
+  - [ ] On-screen markers before click/type.
+  - [ ] Real tasks with a real model and speech key (needs the user's keys).
+  - Note: `reqwest` uses native TLS (SChannel) to avoid the cmake/nasm build that rustls' default crypto needs. Planner requests aren't streamed yet.
 
 ## Later
 - Offline Whisper option (`whisper-rs`, small model; no NVIDIA GPU here).

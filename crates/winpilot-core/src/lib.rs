@@ -11,6 +11,7 @@ mod input;
 mod keys;
 mod log;
 mod stop;
+pub mod tools;
 mod uia;
 mod win;
 

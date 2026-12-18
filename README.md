@@ -9,7 +9,8 @@ and acts on them: pressing buttons and menus by name, and typing.
 
 ## Status
 
-Early preview (Phase 1 of [PLAN.md](PLAN.md)). Windows 10/11, x64.
+Early preview. Windows 10/11, x64. The MCP server (Phase 1 of [PLAN.md](PLAN.md)) works; the
+desktop app (Phase 2) has its core and voice working, and on-screen markers are still to come.
 
 ## Tools
 
@@ -42,6 +43,31 @@ control has no other way to be pressed.
 
 Settings live in `%APPDATA%\winpilot\config.toml`; see [config.example.toml](config.example.toml).
 
+## Desktop app
+
+`winpilot-gui` is a tray app with a small floating bar. Type a task and press Enter, or hold the
+talk key (Right Ctrl by default), say the task and let go. An AI model plans the task and drives
+the same actions as the MCP server, with the same safety rules. The log under the bar shows each
+step; **Stop** ends a task after the current step, and Esc twice stops it at once.
+
+It works with any OpenAI-compatible API:
+
+| Setting | Default | Notes |
+|---|---|---|
+| AI model base URL | `https://openrouter.ai/api/v1` | The model must support tool calling. |
+| AI model | (none) | As your provider spells it. |
+| Speech to text base URL | `https://api.groq.com/openai/v1` | Uses `/audio/transcriptions`. |
+| Speech model | `whisper-large-v3-turbo` | Detects the language, English and Bangla included. |
+| Hold to talk | `right ctrl` | Also `right alt`, `f1`-`f24`, `scroll lock`, `pause`. |
+
+Open **Settings** from the bar or the tray icon. Settings are saved to `%APPDATA%\winpilot\gui.toml`.
+API keys go in Windows Credential Manager (`winpilot:llm-api-key`, `winpilot:stt-api-key`), never
+in a file. For portable setups, the `WINPILOT_LLM_API_KEY` and `WINPILOT_STT_API_KEY` environment
+variables take priority. The app logs to `%LOCALAPPDATA%\winpilot\gui.log`. It never logs keys.
+
+Holding the talk key together with another key (a shortcut such as Ctrl+C) or tapping it briefly
+doesn't record anything.
+
 ## Tests
 
 ```powershell
@@ -58,9 +84,10 @@ Needs Rust (MSVC toolchain) and Visual Studio Build Tools with the C++ tools and
 
 ```powershell
 cargo build --release -p winpilot-mcp
+cargo build --release -p winpilot-gui
 ```
 
-The server is `target\release\winpilot-mcp.exe`. Copy it somewhere stable before registering it,
+The server is `target\release\winpilot-mcp.exe` and the app is `target\release\winpilot-gui.exe`. Copy it somewhere stable before registering it,
 so rebuilding doesn't fight a running copy.
 
 ## Use with Claude Code
@@ -83,5 +110,8 @@ In `~/.config/opencode/opencode.json`:
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The planned desktop GUI will use Slint under its Royalty-free
-license, which is not MIT; see PLAN.md.
+MIT, see [LICENSE](LICENSE).
+
+The desktop app is built with [Slint](https://slint.dev), used under the
+[Slint Royalty-free Desktop, Mobile, and Web Applications License](https://slint.dev/terms-and-conditions#royalty-free),
+not MIT. The app's About window shows the "Made with Slint" badge that license asks for.
