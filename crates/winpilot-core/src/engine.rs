@@ -13,13 +13,13 @@ use std::sync::mpsc;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationScrollPattern, IUIAutomationTreeWalker,
+    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationScrollPattern, IUIAutomationTreeWalker,
     IUIAutomationWindowPattern, ScrollAmount, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
     ScrollAmount_SmallIncrement, UIA_ScrollPatternId, UIA_WindowPatternId,
 };
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetWindowThreadProcessId, IDYES, MB_DEFBUTTON2, PostMessageW, WM_CLOSE, WindowFromPoint, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    GA_ROOT, GetAncestor, GetWindowThreadProcessId, IDYES, IsWindow, MB_DEFBUTTON2, PostMessageW, WM_CLOSE, WindowFromPoint, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
 };
 use windows::core::HSTRING;
 
@@ -37,6 +37,33 @@ impl Target {
         self.id.is_none() && self.name.is_none()
     }
 }
+
+/// What `wait_for` waits for.
+#[derive(Debug, Clone)]
+pub enum WaitFor {
+    /// A window matching the spec exists (it may be opening).
+    Window,
+    /// The window closes.
+    WindowClosed,
+    /// A control appears.
+    Appears(Target),
+    /// A control goes away (removed or scrolled off).
+    Disappears(Target),
+    /// A control becomes enabled.
+    Enabled(Target),
+    /// Text shows up in any control's name or value (case-insensitive).
+    Text(String),
+    /// Anything in the window (or in `scope`) changes. `from_now` compares with the window as it is
+    /// now instead of with the last read_window.
+    Changes { scope: Target, from_now: bool },
+}
+
+/// Default and longest wait.
+pub const WAIT_DEFAULT_MS: u64 = 10_000;
+pub const WAIT_MAX_MS: u64 = 300_000;
+const WAIT_POLL_MS: u64 = 250;
+/// Most changed lines reported.
+const WAIT_MAX_DIFF: usize = 40;
 
 type Job = Box<dyn FnOnce(&mut Ctx) + Send>;
 
@@ -97,6 +124,11 @@ impl Engine {
         self.run(move |c| c.read_window(&window, max_items))
     }
 
+    /// Waits until a condition holds in a window: see [`WaitFor`].
+    pub fn wait_for(&self, window: String, condition: WaitFor, timeout_ms: Option<u64>) -> Result<String> {
+        self.run(move |c| c.wait_for(&window, &condition, timeout_ms))
+    }
+
     /// Presses a button, menu item, checkbox, tab, list item and so on.
     pub fn press(&self, window: String, target: Target) -> Result<String> {
         self.run(move |c| c.press(&window, &target))
@@ -152,9 +184,14 @@ pub struct Screenshot {
 pub struct Ctx {
     auto: IUIAutomation,
     walker: IUIAutomationTreeWalker,
+    /// One cache request for whole-tree reads.
+    tree_request: Option<IUIAutomationCacheRequest>,
     config: Config,
     cache_hwnd: isize,
     cache: Vec<IUIAutomationElement>,
+    /// The last read_window of `cache_hwnd`, one line per control without ids: the baseline for
+    /// `wait_for` changes.
+    last_lines: Vec<String>,
     /// Per window: screen origin and scale of its last screenshot, to map click coordinates.
     shots: HashMap<isize, ((i32, i32), f64)>,
 }
@@ -162,10 +199,63 @@ pub struct Ctx {
 const MAX_WALK: usize = 5000;
 
 impl Ctx {
+    /// Walks the control view under `root`: one cache request when the app supports it,
+    /// otherwise element by element.
+    fn walk(&self, root: &IUIAutomationElement, visit: impl FnMut(&IUIAutomationElement, &uia::Node, usize) -> bool) {
+        let mut visit = visit;
+        if let Some(req) = &self.tree_request
+            && std::env::var_os("WINPILOT_NO_CACHE").is_none()
+            && uia::walk_cached(req, root, MAX_WALK, &mut visit).is_some()
+        {
+            return;
+        }
+        uia::walk(&self.walker, root, MAX_WALK, visit);
+    }
+}
+
+#[derive(Default)]
+struct Snapshot {
+    items: Vec<(usize, String, IUIAutomationElement)>,
+    truncated: bool,
+}
+
+/// Lines in `new` but not `old`, and in `old` but not `new`, counting repeats.
+fn diff_lines<'a>(old: &'a [String], new: &'a [String]) -> (Vec<&'a String>, Vec<&'a String>) {
+    let mut counts: HashMap<&String, i64> = HashMap::new();
+    for l in old {
+        *counts.entry(l).or_default() += 1;
+    }
+    let mut added = Vec::new();
+    for l in new {
+        let c = counts.entry(l).or_default();
+        if *c > 0 {
+            *c -= 1;
+        } else {
+            added.push(l);
+        }
+    }
+    let mut left: HashMap<&String, i64> = HashMap::new();
+    for l in new {
+        *left.entry(l).or_default() += 1;
+    }
+    let mut removed = Vec::new();
+    for l in old {
+        let c = left.entry(l).or_default();
+        if *c > 0 {
+            *c -= 1;
+        } else {
+            removed.push(l);
+        }
+    }
+    (added, removed)
+}
+
+impl Ctx {
     fn new(config: Config) -> Result<Self> {
         let auto: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
         let walker = unsafe { auto.ControlViewWalker()? };
-        Ok(Self { auto, walker, config, cache_hwnd: 0, cache: Vec::new(), shots: HashMap::new() })
+        let tree_request = uia::tree_request(&auto).ok();
+        Ok(Self { auto, walker, tree_request, config, cache_hwnd: 0, cache: Vec::new(), last_lines: Vec::new(), shots: HashMap::new() })
     }
 
     fn log(&self, action: &str, detail: serde_json::Value) {
@@ -226,16 +316,12 @@ impl Ctx {
             .map_err(|e| anyhow!("can't read {} (it may run as administrator): {e}", w.process))
     }
 
-    fn read_window(&mut self, spec: &str, max_items: Option<usize>) -> Result<String> {
-        let w = self.window(spec)?;
-        let root = self.root(&w)?;
-        let max = max_items.unwrap_or(self.config.max_read_items).clamp(1, 5000);
-        let mut lines = String::new();
-        let mut cache = Vec::new();
-        let mut truncated = false;
+    /// Walks `root` and returns its listed controls: indent, text (without id) and element.
+    fn snapshot(&self, root: &IUIAutomationElement, max: usize) -> Snapshot {
+        let mut snap = Snapshot::default();
         // Indent by listed ancestors only; unnamed layout panes stay invisible.
         let mut indent_at_depth: Vec<usize> = vec![0];
-        uia::walk(&self.walker, &root, MAX_WALK, |e, n, depth| {
+        self.walk(root, |e, n, depth| {
             indent_at_depth.truncate(depth + 1);
             let indent = *indent_at_depth.last().unwrap_or(&0);
             if depth > 0 && n.offscreen {
@@ -244,44 +330,87 @@ impl Ctx {
             let val = uia::value(e, n, 200);
             let listed = depth > 0 && (!n.name.trim().is_empty() || uia::is_interactive(n.ctype) || val.is_some());
             if listed {
-                if cache.len() >= max {
-                    truncated = true;
+                if snap.items.len() >= max {
+                    snap.truncated = true;
                     return false;
                 }
-                cache.push(e.clone());
-                let _ = write!(lines, "{}e{} {}", "  ".repeat(indent), cache.len(), uia::type_name(n.ctype));
+                let mut text = uia::type_name(n.ctype).to_string();
                 if !n.name.trim().is_empty() {
-                    let _ = write!(lines, " \"{}\"", uia::clip(n.name.trim(), 120));
+                    let _ = write!(text, " \"{}\"", uia::clip(n.name.trim(), 120));
                 }
                 if !n.automation_id.is_empty() && n.automation_id.len() <= 60 && !n.automation_id.chars().all(|c| c.is_ascii_digit()) {
-                    let _ = write!(lines, " #{}", n.automation_id);
+                    let _ = write!(text, " #{}", n.automation_id);
                 }
                 if let Some(v) = val {
-                    let _ = write!(lines, " value=\"{v}\"");
+                    let _ = write!(text, " value=\"{v}\"");
                 }
                 if n.password {
-                    lines.push_str(" [password]");
+                    text.push_str(" [password]");
                 }
                 if !n.enabled {
-                    lines.push_str(" [disabled]");
+                    text.push_str(" [disabled]");
                 }
-                lines.push('\n');
+                snap.items.push((indent, text, e.clone()));
             }
             indent_at_depth.push(if listed { indent + 1 } else { indent });
             true
         });
+        snap
+    }
+
+    /// Reads the whole window, makes it the id cache and the wait_for baseline.
+    fn read_into_cache(&mut self, w: &WindowInfo, max: usize) -> Result<Snapshot> {
+        let root = self.root(w)?;
+        let snap = self.snapshot(&root, max);
         self.cache_hwnd = w.hwnd;
-        self.cache = cache;
+        self.cache = snap.items.iter().map(|(_, _, e)| e.clone()).collect();
+        self.last_lines = snap.items.iter().map(|(_, t, _)| t.clone()).collect();
+        Ok(snap)
+    }
+
+    fn read_window(&mut self, spec: &str, max_items: Option<usize>) -> Result<String> {
+        let w = self.window(spec)?;
+        let max = max_items.unwrap_or(self.config.max_read_items).clamp(1, 5000);
+        let snap = self.read_into_cache(&w, max)?;
         self.log("read_window", json!({ "window": w.summary(), "items": self.cache.len() }));
         let mut out = format!("window {}\n", w.summary());
-        if self.cache.is_empty() {
-            out.push_str("(no readable controls: the app may draw its own UI. A screenshot tool is planned.)\n");
+        if snap.items.is_empty() {
+            out.push_str("(no readable controls: the app may draw its own UI; try screenshot)\n");
         }
-        out.push_str(&lines);
-        if truncated {
+        for (i, (indent, text, _)) in snap.items.iter().enumerate() {
+            let _ = writeln!(out, "{}e{} {text}", "  ".repeat(*indent), i + 1);
+        }
+        if snap.truncated {
             let _ = writeln!(out, "… stopped at {max} items; pass a larger max_items to see more");
         }
         Ok(out)
+    }
+
+    /// First control under `root` whose name matches (exact, then partial), optionally of a type.
+    fn find_by_name(&self, root: &IUIAutomationElement, name: &str, control_type: Option<&str>) -> Option<IUIAutomationElement> {
+        let name = name.trim().to_lowercase();
+        let want_type = control_type.map(str::to_lowercase);
+        let mut exact: Option<IUIAutomationElement> = None;
+        let mut partial: Option<IUIAutomationElement> = None;
+        self.walk(root, |e, n, depth| {
+            if exact.is_some() {
+                return false;
+            }
+            if depth > 0 && n.offscreen {
+                return false;
+            }
+            let type_ok = want_type.as_ref().is_none_or(|t| uia::type_name(n.ctype).to_lowercase() == *t);
+            let nm = n.name.trim().to_lowercase();
+            if depth > 0 && type_ok && !nm.is_empty() {
+                if nm == name {
+                    exact = Some(e.clone());
+                } else if partial.is_none() && nm.contains(&name) {
+                    partial = Some(e.clone());
+                }
+            }
+            true
+        });
+        exact.or(partial)
     }
 
     fn find(&mut self, w: &WindowInfo, t: &Target) -> Result<IUIAutomationElement> {
@@ -302,29 +431,188 @@ impl Ctx {
             uia::node(&e).map_err(|_| anyhow!("{id} is gone (the window changed); call read_window again"))?;
             return Ok(e);
         }
-        let name = t.name.as_deref().unwrap_or("").trim().to_lowercase();
-        let want_type = t.control_type.as_deref().map(str::to_lowercase);
         let root = self.root(w)?;
-        let mut exact: Vec<IUIAutomationElement> = Vec::new();
-        let mut partial: Vec<IUIAutomationElement> = Vec::new();
-        uia::walk(&self.walker, &root, MAX_WALK, |e, n, depth| {
-            if depth > 0 && n.offscreen {
-                return false;
-            }
-            let type_ok = want_type.as_ref().is_none_or(|t| uia::type_name(n.ctype).to_lowercase() == *t);
-            let nm = n.name.trim().to_lowercase();
-            if depth > 0 && type_ok && !nm.is_empty() {
-                if nm == name {
-                    exact.push(e.clone());
-                } else if nm.contains(&name) {
-                    partial.push(e.clone());
-                }
-            }
-            true
-        });
-        exact.into_iter().chain(partial).next().ok_or_else(|| {
+        self.find_by_name(&root, t.name.as_deref().unwrap_or(""), t.control_type.as_deref()).ok_or_else(|| {
             anyhow!("no control named \"{}\" in {}; call read_window to see the controls", t.name.as_deref().unwrap_or(""), w.process)
         })
+    }
+
+    fn wait_for(&mut self, spec: &str, cond: &WaitFor, timeout_ms: Option<u64>) -> Result<String> {
+        self.check_not_stopped()?;
+        let timeout = timeout_ms.unwrap_or(WAIT_DEFAULT_MS).clamp(100, WAIT_MAX_MS);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout);
+        let secs = |ms: u64| format!("{:.1} s", ms as f64 / 1000.0);
+        let started = std::time::Instant::now();
+        let tick = |this: &Self| -> Result<bool> {
+            this.check_not_stopped()?;
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(WAIT_POLL_MS));
+            Ok(true)
+        };
+
+        // Window-level conditions don't need the window to exist yet.
+        match cond {
+            WaitFor::Window => loop {
+                if let Ok(w) = self.window(spec) {
+                    return Ok(format!("window open after {}: {}", secs(started.elapsed().as_millis() as u64), w.summary()));
+                }
+                if !tick(self)? {
+                    bail!("timed out after {}: no window matching \"{spec}\" opened", secs(timeout));
+                }
+            },
+            WaitFor::WindowClosed => {
+                let Ok(w) = self.window(spec) else {
+                    return Ok(format!("no window matching \"{spec}\" is open"));
+                };
+                loop {
+                    if !unsafe { IsWindow(Some(w.handle())) }.as_bool() {
+                        return Ok(format!("{} closed after {}", w.process, secs(started.elapsed().as_millis() as u64)));
+                    }
+                    if !tick(self)? {
+                        bail!("timed out after {}: {} is still open", secs(timeout), w.summary());
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        let w = self.window(spec)?;
+        let gone = || !unsafe { IsWindow(Some(w.handle())) }.as_bool();
+        match cond {
+            WaitFor::Appears(t) | WaitFor::Enabled(t) => {
+                let enabled = matches!(cond, WaitFor::Enabled(_));
+                let name = t.name.as_deref().unwrap_or("");
+                if name.trim().is_empty() && t.id.is_none() {
+                    bail!("give the name of the control to wait for");
+                }
+                loop {
+                    let found = if t.id.is_some() { self.find(&w, t).ok() } else {
+                        self.root(&w).ok().and_then(|r| self.find_by_name(&r, name, t.control_type.as_deref()))
+                    };
+                    if let Some(e) = found
+                        && let Ok(n) = uia::node(&e)
+                        && (!enabled || n.enabled)
+                    {
+                        let label = format!("{} \"{}\"", uia::type_name(n.ctype), n.name.trim());
+                        let what = if enabled { "is enabled" } else { "appeared" };
+                        return Ok(format!("{label} {what} after {} in {}", secs(started.elapsed().as_millis() as u64), w.process));
+                    }
+                    if gone() {
+                        bail!("{} closed while waiting", w.process);
+                    }
+                    if !tick(self)? {
+                        let what = if enabled { "became enabled" } else { "appeared" };
+                        bail!("timed out after {}: no control named \"{name}\" {what} in {}", secs(timeout), w.process);
+                    }
+                }
+            }
+            WaitFor::Disappears(t) => {
+                if t.is_empty() {
+                    bail!("give the id or name of the control to wait for");
+                }
+                // An id pins one element; a name is searched again each time.
+                let pinned = if t.id.is_some() { Some(self.find(&w, t)?) } else { None };
+                loop {
+                    let present = match &pinned {
+                        Some(e) => uia::node(e).is_ok_and(|n| !n.offscreen),
+                        None => self
+                            .root(&w)
+                            .ok()
+                            .and_then(|r| self.find_by_name(&r, t.name.as_deref().unwrap_or(""), t.control_type.as_deref()))
+                            .is_some(),
+                    };
+                    if !present {
+                        return Ok(format!("the control is gone after {}", secs(started.elapsed().as_millis() as u64)));
+                    }
+                    if gone() {
+                        return Ok(format!("{} closed", w.process));
+                    }
+                    if !tick(self)? {
+                        bail!("timed out after {}: the control is still there", secs(timeout));
+                    }
+                }
+            }
+            WaitFor::Text(text) => {
+                let needle = text.trim().to_lowercase();
+                if needle.is_empty() {
+                    bail!("give the text to wait for");
+                }
+                loop {
+                    let root = self.root(&w)?;
+                    let snap = self.snapshot(&root, 5000);
+                    if let Some((_, line, _)) = snap.items.iter().find(|(_, l, _)| l.to_lowercase().contains(&needle)) {
+                        return Ok(format!("found after {}: {line}", secs(started.elapsed().as_millis() as u64)));
+                    }
+                    if gone() {
+                        bail!("{} closed while waiting", w.process);
+                    }
+                    if !tick(self)? {
+                        bail!("timed out after {}: \"{text}\" didn't show up in {}", secs(timeout), w.process);
+                    }
+                }
+            }
+            WaitFor::Changes { scope, from_now } => {
+                let max = 5000;
+                let scope_root = if scope.is_empty() { None } else { Some(self.find(&w, scope)?) };
+                let read = |this: &Self| -> Result<Vec<String>> {
+                    let root = match &scope_root {
+                        Some(e) => e.clone(),
+                        None => this.root(&w)?,
+                    };
+                    Ok(this.snapshot(&root, max).items.into_iter().map(|(_, t, _)| t).collect())
+                };
+                let baseline = if !*from_now && scope_root.is_none() && self.cache_hwnd == w.hwnd && !self.last_lines.is_empty() {
+                    self.last_lines.clone()
+                } else {
+                    read(self)?
+                };
+                loop {
+                    if gone() {
+                        return Ok(format!("{} closed", w.process));
+                    }
+                    let now = read(self)?;
+                    if now != baseline {
+                        let (added, removed) = diff_lines(&baseline, &now);
+                        // Refresh ids so the new controls can be used straight away.
+                        let full = self.read_into_cache(&w, self.config.max_read_items.max(1))?;
+                        let mut used = vec![false; full.items.len()];
+                        let mut out = format!(
+                            "changed after {} in {}: {} new, {} gone (ids below are from a fresh read_window)\n",
+                            secs(started.elapsed().as_millis() as u64),
+                            w.process,
+                            added.len(),
+                            removed.len()
+                        );
+                        for line in added.iter().take(WAIT_MAX_DIFF) {
+                            let id = full.items.iter().enumerate().position(|(i, (_, t, _))| !used[i] && t == *line);
+                            match id {
+                                Some(i) => {
+                                    used[i] = true;
+                                    let _ = writeln!(out, "+ e{} {line}", i + 1);
+                                }
+                                None => {
+                                    let _ = writeln!(out, "+ {line}");
+                                }
+                            }
+                        }
+                        for line in removed.iter().take(WAIT_MAX_DIFF.saturating_sub(added.len().min(WAIT_MAX_DIFF))) {
+                            let _ = writeln!(out, "- {line}");
+                        }
+                        if added.len() + removed.len() > WAIT_MAX_DIFF {
+                            let _ = writeln!(out, "… more changes; read_window to see all");
+                        }
+                        self.log("wait_for", json!({ "window": w.summary(), "added": added.len(), "removed": removed.len() }));
+                        return Ok(out);
+                    }
+                    if !tick(self)? {
+                        bail!("timed out after {}: nothing changed in {}", secs(timeout), w.process);
+                    }
+                }
+            }
+            WaitFor::Window | WaitFor::WindowClosed => unreachable!(),
+        }
     }
 
     fn press(&mut self, spec: &str, t: &Target) -> Result<String> {

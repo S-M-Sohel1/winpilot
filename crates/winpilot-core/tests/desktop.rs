@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAtt
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
-use winpilot_core::{Config, Engine, Target};
+use winpilot_core::{Config, Engine, Target, WaitFor};
 
 const BUTTON_ID: usize = 101;
 static CLICKS: AtomicU32 = AtomicU32::new(0);
@@ -274,4 +274,77 @@ fn run_steps_runs_in_order_and_stops_at_the_first_failure() {
     assert_eq!(CLICKS.load(Ordering::SeqCst), before + 3, "refused runs must not press anything");
 
     e.close_window(win).unwrap();
+}
+
+/// Changes the test window's label from another thread after `ms`, as an app would on its own.
+fn set_label_later(text: &'static str, ms: u64) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        unsafe {
+            let _ = SetWindowTextW(HWND(LABEL.load(Ordering::SeqCst) as *mut c_void), &HSTRING::from(text));
+        }
+    })
+}
+
+#[test]
+#[ignore = "drives the real desktop; run with --ignored"]
+fn wait_for_sees_changes_text_controls_and_windows() {
+    let tw = spawn_window();
+    let win = format!("0x{:X}", tw.hwnd);
+    let e = Engine::start(Config { log_actions: false, allow_own_windows: true, ..Config::default() }).unwrap();
+    let t0 = std::time::Instant::now();
+
+    // changes: compared with the last read; returns only what's new, with an id that works.
+    e.read_window(win.clone(), None).unwrap();
+    let bg = set_label_later("hello from the app", 600);
+    let out = e.wait_for(win.clone(), WaitFor::Changes { scope: Target::default(), from_now: false }, Some(5000)).unwrap();
+    bg.join().unwrap();
+    assert!(t0.elapsed() >= Duration::from_millis(550), "returned before the change");
+    // The label and the list (which takes its name from the label) both change.
+    assert!(out.contains("2 new, 2 gone"), "{out}");
+    assert!(t0.elapsed() < Duration::from_millis(2500), "too slow to notice: {:?}", t0.elapsed());
+    let new_line = out.lines().find(|l| l.starts_with("+ e")).unwrap_or_else(|| panic!("{out}"));
+    assert!(new_line.contains("hello from the app"), "{out}");
+    assert!(!out.contains("Press me"), "unchanged controls must not be listed:\n{out}");
+    let id = new_line[2..].split_whitespace().next().unwrap();
+    let read = e.read_window(win.clone(), None).unwrap();
+    assert!(read.contains(&format!("{id} Text \"hello from the app\"")), "{id} not valid:\n{read}");
+
+    // changes from_now: nothing changes, so it times out as an error.
+    let err = e
+        .wait_for(win.clone(), WaitFor::Changes { scope: Target::default(), from_now: true }, Some(600))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("timed out") && err.contains("nothing changed"), "{err}");
+
+    // text shows up later.
+    let bg = set_label_later("ready now", 400);
+    let out = e.wait_for(win.clone(), WaitFor::Text("READY now".into()), Some(5000)).unwrap();
+    bg.join().unwrap();
+    assert!(out.contains("ready now"), "{out}");
+
+    // a control that's already there, one that never comes, and one that goes away.
+    assert!(e.wait_for(win.clone(), WaitFor::Appears(by_name("Press me")), Some(2000)).unwrap().contains("appeared"));
+    assert!(e.wait_for(win.clone(), WaitFor::Enabled(by_name("Press me")), Some(2000)).unwrap().contains("is enabled"));
+    let err = e.wait_for(win.clone(), WaitFor::Appears(by_name("Never there")), Some(500)).unwrap_err().to_string();
+    assert!(err.contains("timed out"), "{err}");
+    let bg = set_label_later("something else", 400);
+    let out = e.wait_for(win.clone(), WaitFor::Disappears(by_name("ready now")), Some(5000)).unwrap();
+    bg.join().unwrap();
+    assert!(out.contains("gone"), "{out}");
+
+    // windows: one that never opens, then ours closing.
+    let err = e.wait_for("no-such-window-xyz".into(), WaitFor::Window, Some(400)).unwrap_err().to_string();
+    assert!(err.contains("timed out"), "{err}");
+    assert!(e.wait_for(win.clone(), WaitFor::Window, Some(1000)).unwrap().contains("window open"));
+    let hwnd = tw.hwnd;
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    });
+    let out = e.wait_for(win, WaitFor::WindowClosed, Some(5000)).unwrap();
+    closer.join().unwrap();
+    assert!(out.contains("closed"), "{out}");
 }

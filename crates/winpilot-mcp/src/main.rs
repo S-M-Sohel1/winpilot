@@ -271,8 +271,48 @@ struct RunStepsArgs {
     steps: Vec<Step>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct WaitForArgs {
+    /// Window handle (0x1A2B), process name or title text. For condition "window", the window to wait for.
+    window: String,
+    /// changes, appears, disappears, enabled, text, window or window_closed.
+    condition: String,
+    /// Control id from the last read_window (appears/disappears/enabled, or the area to watch for changes).
+    id: Option<String>,
+    /// Control name (appears/disappears/enabled, or the area to watch for changes).
+    name: Option<String>,
+    /// Narrows a name, like Button, Edit, ListItem.
+    control_type: Option<String>,
+    /// For condition "text": text to wait for (case-insensitive).
+    text: Option<String>,
+    /// Give up after this long; default 10000, max 300000.
+    timeout_ms: Option<u64>,
+    /// For "changes": compare with the window as it is now, not with the last read_window.
+    from_now: Option<bool>,
+}
+
 #[tool_router(router = steps_router)]
 impl WinPilot {
+    #[tool(description = "Wait until something happens in a window instead of reading it again and again. \
+        condition: changes (anything in the window changes; returns only new and removed controls, with fresh ids), \
+        appears / disappears / enabled (a control by name or id), text (text shows up anywhere), \
+        window (a window matching `window` opens), window_closed. Checks 4 times a second; timeout_ms defaults \
+        to 10000 (max 300000). A timeout is an error.",
+        annotations(read_only_hint = true))]
+    async fn wait_for(&self, Parameters(a): Parameters<WaitForArgs>) -> CallToolResult {
+        let e = self.engine.clone();
+        let args = serde_json::to_value(serde_json::json!({
+            "condition": a.condition, "id": a.id, "name": a.name, "control_type": a.control_type,
+            "text": a.text, "from_now": a.from_now,
+        }))
+        .unwrap_or_default();
+        call(move || {
+            let cond = winpilot_core::tools::wait_condition(&args)?;
+            e.wait_for(a.window, cond, a.timeout_ms)
+        })
+        .await
+    }
+
     #[tool(
         description = "Run several actions in one call, in order, to save round trips: e.g. open_app, wait, \
                        type_text, press_keys. Each step is {\"tool\": name, \"args\": {...}} with that tool's args; \

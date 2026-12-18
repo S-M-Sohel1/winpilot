@@ -17,4 +17,4 @@ mod uia;
 mod win;
 
 pub use config::Config;
-pub use engine::{Engine, Screenshot, Target};
+pub use engine::{Engine, Screenshot, Target, WaitFor};

@@ -3,6 +3,7 @@
 use anyhow::{Result, anyhow};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VariantClear};
 use windows::core::Interface;
 
 pub struct Node {
@@ -13,6 +14,8 @@ pub struct Node {
     pub offscreen: bool,
     pub password: bool,
     pub rect: RECT,
+    /// Read from a cache request: `value` reads the cached Value first.
+    pub cached: bool,
 }
 
 pub fn node(e: &IUIAutomationElement) -> Result<Node> {
@@ -25,8 +28,79 @@ pub fn node(e: &IUIAutomationElement) -> Result<Node> {
             offscreen: e.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false),
             password: e.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false),
             rect: e.CurrentBoundingRectangle().unwrap_or_default(),
+            cached: false,
         })
     }
+}
+
+/// Like [`node`], from properties fetched by [`walk_cached`]: no calls into the app.
+fn cached_node(e: &IUIAutomationElement) -> Result<Node> {
+    unsafe {
+        Ok(Node {
+            name: e.CachedName().map(|b| b.to_string()).unwrap_or_default(),
+            ctype: e.CachedControlType()?.0,
+            automation_id: e.CachedAutomationId().map(|b| b.to_string()).unwrap_or_default(),
+            enabled: e.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(true),
+            offscreen: e.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false),
+            password: e.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false),
+            rect: e.CachedBoundingRectangle().unwrap_or_default(),
+            cached: true,
+        })
+    }
+}
+
+/// Builds a cache request for everything a walk reads, over the whole control-view subtree.
+pub fn tree_request(auto: &IUIAutomation) -> Result<IUIAutomationCacheRequest> {
+    unsafe {
+        let r = auto.CreateCacheRequest()?;
+        for id in [
+            UIA_NamePropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_IsPasswordPropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_ValueValuePropertyId,
+            UIA_IsValuePatternAvailablePropertyId,
+        ] {
+            r.AddProperty(id)?;
+        }
+        r.SetTreeScope(TreeScope_Subtree)?;
+        r.SetTreeFilter(&auto.ControlViewCondition()?)?;
+        Ok(r)
+    }
+}
+
+/// Depth-first walk like [`walk`], but the whole subtree and its properties come from one cache
+/// request, which is far faster for big windows. Returns None if the app doesn't support it.
+pub fn walk_cached(
+    request: &IUIAutomationCacheRequest,
+    root: &IUIAutomationElement,
+    max_nodes: usize,
+    mut visit: impl FnMut(&IUIAutomationElement, &Node, usize) -> bool,
+) -> Option<usize> {
+    let root = unsafe { root.BuildUpdatedCache(request).ok()? };
+    let mut stack: Vec<(IUIAutomationElement, usize)> = vec![(root, 0)];
+    let mut seen = 0;
+    while let Some((e, depth)) = stack.pop() {
+        if seen >= max_nodes {
+            break;
+        }
+        seen += 1;
+        let Ok(n) = cached_node(&e) else { continue };
+        if !visit(&e, &n, depth) {
+            continue;
+        }
+        let Ok(kids) = (unsafe { e.GetCachedChildren() }) else { continue };
+        let count = unsafe { kids.Length() }.unwrap_or(0).min(2000);
+        for i in (0..count).rev() {
+            if let Ok(c) = unsafe { kids.GetElement(i) } {
+                stack.push((c, depth + 1));
+            }
+        }
+    }
+    Some(seen)
 }
 
 pub fn type_name(id: i32) -> &'static str {
@@ -58,10 +132,38 @@ fn pattern<T: Interface>(e: &IUIAutomationElement, id: UIA_PATTERN_ID) -> Option
     unsafe { e.GetCurrentPatternAs::<T>(id).ok() }
 }
 
+/// A cached property, if it was fetched and holds a value of the expected kind.
+fn cached_variant<R>(e: &IUIAutomationElement, id: UIA_PROPERTY_ID, read: impl FnOnce(&VARIANT) -> Option<R>) -> Option<R> {
+    let mut v = unsafe { e.GetCachedPropertyValue(id).ok()? };
+    let out = read(&v);
+    unsafe {
+        let _ = VariantClear(&mut v);
+    }
+    out
+}
+
+fn cached_bool(e: &IUIAutomationElement, id: UIA_PROPERTY_ID) -> Option<bool> {
+    cached_variant(e, id, |v| unsafe {
+        (v.Anonymous.Anonymous.vt == VT_BOOL).then(|| v.Anonymous.Anonymous.Anonymous.boolVal.as_bool())
+    })
+}
+
+fn cached_string(e: &IUIAutomationElement, id: UIA_PROPERTY_ID) -> Option<String> {
+    cached_variant(e, id, |v| unsafe {
+        (v.Anonymous.Anonymous.vt == VT_BSTR).then(|| v.Anonymous.Anonymous.Anonymous.bstrVal.to_string())
+    })
+}
+
 /// Short text content of an edit/document control, or None.
 pub fn value(e: &IUIAutomationElement, n: &Node, max_chars: usize) -> Option<String> {
     if n.password || !has_text_value(n.ctype) {
         return None;
+    }
+    if n.cached
+        && cached_bool(e, UIA_IsValuePatternAvailablePropertyId) == Some(true)
+        && let Some(text) = cached_string(e, UIA_ValueValuePropertyId)
+    {
+        return Some(clip(&text, max_chars));
     }
     let text = if let Some(v) = pattern::<IUIAutomationValuePattern>(e, UIA_ValuePatternId) {
         unsafe { v.CurrentValue().ok().map(|b| b.to_string()) }

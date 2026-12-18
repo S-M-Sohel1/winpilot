@@ -1,7 +1,7 @@
 //! Tool definitions (name, description, JSON schema) and a dispatcher, for agents that call
 //! tools by name with JSON arguments, such as an OpenAI-style function-calling planner.
 
-use crate::engine::{Engine, Target};
+use crate::engine::{Engine, Target, WaitFor};
 use crate::stop;
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
@@ -48,8 +48,34 @@ const MAX_WAIT_MS: u64 = 10_000;
 /// Tools a step may use: actions and reads, not screenshots or nested runs.
 const STEP_TOOLS: &[&str] = &[
     "list_windows", "read_window", "press", "type_text", "press_keys", "click", "scroll", "open_app",
-    "close_window", "focus_window", "wait",
+    "close_window", "focus_window", "wait", "wait_for",
 ];
+
+pub const WAIT_FOR_DESCRIPTION: &str = "Wait until something happens in a window instead of reading it again and again. \
+    condition: changes (anything in the window changes; returns only the new and removed controls, with fresh ids), \
+    appears / disappears / enabled (a control, by name or id), text (text shows up anywhere), \
+    window (a window matching `window` opens), window_closed. Checks 4 times a second; \
+    timeout_ms defaults to 10000 (max 300000). A timeout is an error.";
+
+/// Parses wait_for's arguments into a condition.
+pub fn wait_condition(args: &Value) -> Result<WaitFor> {
+    let cond = args.get("condition").and_then(Value::as_str).unwrap_or("changes");
+    Ok(match cond {
+        "changes" => WaitFor::Changes {
+            scope: target(args),
+            from_now: args.get("from_now").and_then(Value::as_bool).unwrap_or(false),
+        },
+        "appears" => WaitFor::Appears(target(args)),
+        "disappears" => WaitFor::Disappears(target(args)),
+        "enabled" => WaitFor::Enabled(target(args)),
+        "text" => WaitFor::Text(s(args, "text")?),
+        "window" => WaitFor::Window,
+        "window_closed" => WaitFor::WindowClosed,
+        other => anyhow::bail!(
+            "unknown condition \"{other}\"; use changes, appears, disappears, enabled, text, window or window_closed"
+        ),
+    })
+}
 
 /// JSON schema for run_steps, shared by every caller.
 pub fn run_steps_schema() -> Value {
@@ -161,6 +187,21 @@ pub fn definitions() -> Vec<ToolDef> {
             description: "Bring a window to the front.",
             parameters: object(json!({ "window": window() }), json!({}), &["window"]),
         },
+        ToolDef {
+            name: "wait_for",
+            description: WAIT_FOR_DESCRIPTION,
+            parameters: object(
+                json!({
+                    "window": window(),
+                    "condition": { "type": "string", "enum": ["changes", "appears", "disappears", "enabled", "text", "window", "window_closed"] },
+                    "text": { "type": "string", "description": "For condition text." },
+                    "timeout_ms": { "type": "integer" },
+                    "from_now": { "type": "boolean", "description": "For changes: compare with the window as it is now, not with the last read_window." }
+                }),
+                target_props(),
+                &["window", "condition"],
+            ),
+        },
         ToolDef { name: "run_steps", description: RUN_STEPS_DESCRIPTION, parameters: run_steps_schema() },
         ToolDef {
             name: "screenshot",
@@ -220,6 +261,10 @@ impl Engine {
                 Err(e) => ToolOutput { text: format!("{e:#}"), jpeg: None, is_error: true },
             },
             "run_steps" => self.run_steps(args),
+            "wait_for" => text(s(args, "window").and_then(|w| {
+                let cond = wait_condition(args)?;
+                self.wait_for(w, cond, opt_u(args, "timeout_ms"))
+            })),
             "wait" => {
                 let ms = opt_u(args, "ms").unwrap_or(500).min(MAX_WAIT_MS);
                 std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -296,7 +341,7 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), defs.len());
-        assert_eq!(defs.len(), 12);
+        assert_eq!(defs.len(), 13);
         for d in &defs {
             assert_eq!(d.parameters["type"], "object", "{}", d.name);
             for r in d.parameters["required"].as_array().unwrap() {

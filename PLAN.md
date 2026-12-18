@@ -60,13 +60,14 @@
 ## Phase 3: Close the gaps, then prove it
 Based on a review of similar projects (CursorTouch Windows-MCP, Terminator, Stormrider, openSkydive, wincrust, winvision-mcp): winpilot's angle is finishing tasks in fewer AI steps, safety the AI can't get around, and Bangla. One item at a time, each tested before the next:
 1. [x] Several steps per call: `run_steps` runs up to 25 actions (plus `wait`), checks every step before running any, stops at the first failure, decline or Esc twice. In MCP and the app's planner. Desktop test + MCP check: 4 actions in one call, ~1.5 s.
-2. [ ] Faster tree reads: UI Automation cache requests for big windows (Explorer, Task Manager); measure before and after.
-3. [ ] Background typing: set text without bringing the window to the front where the app allows it.
-4. [ ] OCR fallback: Windows' built-in OCR to read and click text in apps with poor UI Automation.
-5. [ ] Electron/Chromium apps: full control trees for VS Code, Slack, Teams, Discord, WhatsApp desktop; better web pages in Chrome/Edge.
-6. [ ] Safety attack tests: a scripted hostile agent tries to answer winpilot's popup, inject Esc, reach blocked apps; all must fail.
-7. [ ] Speech hints: open window, app and button names sent as the transcription `prompt`; optional language setting (Auto/Bangla/English). The heard text is shown in the risky-action popup.
-- Later: wait_for + verify after each action; Bangla-English cross-script name matching (needs ~200 spelling pairs and ~30 recorded commands); Bangla typing tests (~30 test strings across Notepad, Word, Chrome); competitor benchmark (~20 tasks).
+2. [x] wait_for (moved up for long-running agent tasks): changes (diff against the last read, fresh ids), appears, disappears, enabled, text, window, window_closed; polls 4×/s, default 10 s, max 300 s; timeout is an error. Also a run_steps step. Desktop test + MCP check.
+3. [~] Faster tree reads: done for whole-tree reads via one UI Automation cache request (fallback to the old walk). Calculator 431→104 ms, Settings 515→195 ms, test window 1.35→0.25 s, identical output. Still to measure: Explorer and other big windows.
+4. [ ] Background typing: set text without bringing the window to the front where the app allows it.
+5. [ ] OCR fallback: Windows' built-in OCR to read and click text in apps with poor UI Automation.
+6. [ ] Electron/Chromium apps: full control trees for VS Code, Slack, Teams, Discord, WhatsApp desktop; better web pages in Chrome/Edge.
+7. [ ] Safety attack tests: a scripted hostile agent tries to answer winpilot's popup, inject Esc, reach blocked apps; all must fail.
+8. [ ] Speech hints: open window, app and button names sent as the transcription `prompt`; optional language setting (Auto/Bangla/English). The heard text is shown in the risky-action popup.
+- Later: verify after each action; Bangla-English cross-script name matching (needs ~200 spelling pairs and ~30 recorded commands); Bangla typing tests (~30 test strings across Notepad, Word, Chrome); competitor benchmark (~20 tasks).
 
 ## Later
 - Offline Whisper option (`whisper-rs`, small model; no NVIDIA GPU here).
