@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::uia::{self, Pressed};
 use crate::win::{self, WindowInfo};
-use crate::{apps, capture, keys, input, log, stop};
+use crate::{apps, capture, keys, input, log, marker, stop};
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
-use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationScrollPattern, IUIAutomationTreeWalker,
     IUIAutomationWindowPattern, ScrollAmount, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
@@ -350,6 +350,8 @@ impl Ctx {
             }
         }
         self.check_not_stopped()?;
+        self.mark(n.rect, marker::Shape::Box);
+        self.check_not_stopped()?;
         let how = match uia::press(&e)? {
             Pressed::Done(how) => how.to_string(),
             Pressed::NeedsClick => {
@@ -383,6 +385,8 @@ impl Ctx {
         if replace {
             let e = target.as_ref().ok_or_else(|| anyhow!("replace=true needs an id or name"))?;
             self.guard_password(&w, e, &label)?;
+            self.mark(uia::node(e)?.rect, marker::Shape::Box);
+            self.check_not_stopped()?;
             uia::set_value(e, text)?;
             self.log("set_value", json!({ "window": w.summary(), "control": label, "chars": text.chars().count() }));
             return Ok(format!("set {label} to the text ({} chars)", text.chars().count()));
@@ -398,6 +402,13 @@ impl Ctx {
         let focused = unsafe { self.auto.GetFocusedElement() }.ok();
         if let Some(f) = &focused {
             self.guard_password(&w, f, &label)?;
+        }
+        if let Some(r) = target.as_ref().or(focused.as_ref()).and_then(|e| uia::node(e).ok()).map(|n| n.rect) {
+            self.mark(r, marker::Shape::Box);
+            self.check_not_stopped()?;
+            if win::foreground_root() != w.hwnd {
+                bail!("focus moved to another window before typing; nothing was typed");
+            }
         }
         let hwnd = w.hwnd;
         let thread = unsafe { GetWindowThreadProcessId(w.handle(), None) };
@@ -446,6 +457,11 @@ impl Ctx {
         ));
         self.log("confirm", json!({ "window": w.summary(), "target": label, "allowed": ok }));
         if ok { None } else { Some(format!("The user declined: {what} {label}. Don't retry unless they ask.")) }
+    }
+
+    /// Outlines what's about to be used, if markers are on.
+    fn mark(&self, rect: RECT, shape: marker::Shape) {
+        marker::flash(rect, shape, self.config.marker_ms);
     }
 
     fn front(&self, w: &WindowInfo) -> Result<()> {
@@ -534,6 +550,10 @@ impl Ctx {
         };
         if let Some(msg) = self.confirm_risky(&w, &label, &name, "click") {
             return Ok(msg);
+        }
+        match elem.as_ref().and_then(|e| uia::node(e).ok()) {
+            Some(n) => self.mark(n.rect, marker::Shape::Box),
+            None => self.mark(marker::point(sx, sy), marker::Shape::Ring),
         }
         self.front(&w)?;
         self.check_not_stopped()?;

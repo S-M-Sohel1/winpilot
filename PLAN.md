@@ -53,7 +53,7 @@
   - [x] Planner: OpenAI-compatible chat completions with tool calling; tool list shared with MCP via `winpilot_core::tools`; old tool output trimmed, only the newest screenshot kept; stops on Esc twice, a declined popup, Stop, or max steps.
   - [x] Voice: hold-to-talk key (LL hook; ignores taps under 350 ms and shortcuts), `cpal` mic capture, 16 kHz mono WAV, multipart POST to `/audio/transcriptions`.
   - [x] Tested against a local fake API: typed task and spoken task (real mic, F24 as the key) both drive a test window to the right result; settings save and bad-hotkey message; About window. Release exe 17 MB, ~34 MB RAM idle.
-  - [ ] On-screen markers before click/type.
+  - [x] On-screen markers (core, so MCP and the app both show them): orange outline around the control before press/type/click, a ring for point clicks; layered click-through topmost window on its own thread, hidden before the action. `marker_ms` (default 350, 0 = off). Checked by screen capture; desktop tests and the app's end-to-end test still pass.
   - [ ] Real tasks with a real model and speech key (needs the user's keys).
   - Note: `reqwest` uses native TLS (SChannel) to avoid the cmake/nasm build that rustls' default crypto needs. Planner requests aren't streamed yet.
 

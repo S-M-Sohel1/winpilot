@@ -19,3 +19,7 @@ max_read_items = 400
 
 # Pause after each typed character, in milliseconds. Windows 11 Notepad drops characters below ~15.
 type_delay_ms = 15
+
+# Before pressing, typing into or clicking a control, outline it on screen for this many
+# milliseconds so you can see what's about to be used. 0 turns the markers off.
+marker_ms = 350

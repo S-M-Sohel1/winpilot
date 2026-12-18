@@ -19,6 +19,10 @@ pub struct Config {
     /// Pause after each typed character, in milliseconds. Some apps (Windows 11 Notepad) drop
     /// characters that arrive faster. Env var `WINPILOT_TYPE_DELAY_MS` overrides it.
     pub type_delay_ms: u64,
+    /// Before pressing, typing into or clicking a control, outline it on screen for this many
+    /// milliseconds so you can see what winpilot is about to use. 0 turns markers off.
+    /// Env var `WINPILOT_MARKER_MS` overrides it.
+    pub marker_ms: u64,
     /// Let winpilot see its own process's windows. Off normally, so an agent can't answer
     /// winpilot's own confirm popups. Tests turn it on; it can't be set from the config file.
     #[serde(skip)]
@@ -34,6 +38,7 @@ impl Default for Config {
             log_actions: true,
             max_read_items: 400,
             type_delay_ms: 15,
+            marker_ms: 350,
             allow_own_windows: false,
         }
     }
@@ -49,6 +54,9 @@ impl Config {
         let (mut c, warning) = Self::load_file();
         if let Some(ms) = std::env::var("WINPILOT_TYPE_DELAY_MS").ok().and_then(|v| v.parse().ok()) {
             c.type_delay_ms = ms;
+        }
+        if let Some(ms) = std::env::var("WINPILOT_MARKER_MS").ok().and_then(|v| v.parse().ok()) {
+            c.marker_ms = ms;
         }
         (c, warning)
     }

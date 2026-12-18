@@ -10,7 +10,7 @@ and acts on them: pressing buttons and menus by name, and typing.
 ## Status
 
 Early preview. Windows 10/11, x64. The MCP server (Phase 1 of [PLAN.md](PLAN.md)) works; the
-desktop app (Phase 2) has its core and voice working, and on-screen markers are still to come.
+desktop app (Phase 2) works with typed and spoken tasks.
 
 ## Tools
 
@@ -37,6 +37,9 @@ control has no other way to be pressed.
 - **Esc twice** (quickly, on your real keyboard) stops typing in progress and blocks actions for 5 seconds.
 - **Confirm popup:** pressing a control named Delete, Pay, Send or Submit (or a word starting
   with them), or typing into a password field, shows a Yes/No popup first. Default is No.
+- **Markers:** before pressing, typing into or clicking a control, winpilot outlines it in orange
+  on screen for 350 ms (a ring for clicks at a point), so you can see what it's about to use.
+  The marker can't be clicked and is gone before the action runs. `marker_ms = 0` turns it off.
 - **Block list:** apps listed in `blocked_apps` can't be read or controlled. Empty by default.
 - **Action log:** every action is appended to `%LOCALAPPDATA%\winpilot\actions.log`.
 - Windows running as administrator can't be controlled from a normal process.

@@ -10,6 +10,7 @@ mod engine;
 mod input;
 mod keys;
 mod log;
+mod marker;
 mod stop;
 pub mod tools;
 mod uia;
