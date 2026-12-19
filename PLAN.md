@@ -65,7 +65,11 @@ Based on a review of similar projects (CursorTouch Windows-MCP, Terminator, Stor
 4. [x] Follow-up memory: the app keeps the conversation between tasks, so "now make it blue" or "yes" works. In RAM only; forgotten on New, after 30 idle minutes, or when the model changes. Unit tests + app end-to-end check with a fake model.
 5. [x] Talk while it works: new speech or text redirects the running task at once (a pending model reply is dropped; waits, typing and run_steps end early). Actions pause while the talk key is held. "Stop"/"থামো" stops without asking the model. Desktop test + app end-to-end checks (typed and voice) with a fake model.
    - Also: real keys and clicks now wait while Ctrl, Alt, Shift or Win is held, so they can't turn into shortcuts (app and MCP); Esc twice also stops the app while the model is thinking.
-6. [ ] Background typing: set text without bringing the window to the front where the app allows it.
+6. [x] Background typing: text goes in without bringing the window to the front where the control allows it, and is read back to check; otherwise real keys. Works in classic Edit/RichEdit (WinForms too) at the cursor, and in empty one-line WPF and Chrome fields. Real keys still used for rich web editors, multi-line web boxes, fields with other text in them and passwords. `real_keys` and `background_typing` turn it off.
+   - Also: real typing waits until the control really has the focus; Chrome sometimes lost the first key. Desktop test + WinForms, WPF and Chrome check.
+   - Also fixed: hold-to-talk went dead while the app's own bar had the focus (raw input registered by winit).
+   - Uses the newer UI Automation client, which lists multi-line classic text boxes as Document instead of Edit. Read speed with it: measure as part of item 3.
+   - Not tested: Windows 11 Notepad, Electron apps, Firefox (always real keys).
 7. [ ] Small status bubble: replaces the large bar while a task runs.
 8. [ ] Clipboard, drag, and saving a screenshot to a file: for moving calendar events and attaching pictures.
 9. [ ] OCR fallback: Windows' built-in OCR to read and click text in apps with poor UI Automation.

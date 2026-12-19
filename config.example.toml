@@ -23,3 +23,7 @@ type_delay_ms = 15
 # Before pressing, typing into or clicking a control, outline it on screen for this many
 # milliseconds so you can see what's about to be used. 0 turns the markers off.
 marker_ms = 350
+
+# Type without bringing the window to the front where the control allows it, so you can keep
+# working in another window. false always uses real key presses in the front window.
+background_typing = true

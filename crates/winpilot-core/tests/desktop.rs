@@ -94,7 +94,7 @@ fn spawn_window() -> TestWindow {
     TestWindow { title, hwnd, button }
 }
 
-/// The id of the first listed control whose type and name start with `what`, e.g. `Edit` or
+/// The id of the first listed control whose type and name start with `what`, e.g. `Document` or
 /// `Button "Press me"`, in a read_window outline.
 fn id_of(outline: &str, what: &str) -> String {
     let ctype = what;
@@ -127,28 +127,28 @@ fn every_action_on_a_test_window() {
     let list = e.list_windows(Some(tw.title.clone())).unwrap();
     assert!(list.contains(&tw.title), "{list}");
     let outline = e.read_window(win.clone(), None).unwrap();
-    for want in ["Button \"Press me\"", "Text \"clicked 0\"", "Edit", "List"] {
+    for want in ["Button \"Press me\"", "Text \"clicked 0\"", "Document", "List"] {
         assert!(outline.contains(want), "missing {want} in:\n{outline}");
     }
-    let edit = id_of(&outline, "Edit");
+    let edit = id_of(&outline, "Document");
 
     // type, then select-all + backspace + type again
-    e.type_text(win.clone(), by_id(&edit), "Hello, World! 123".into(), false).unwrap();
+    e.type_text(win.clone(), by_id(&edit), "Hello, World! 123".into(), false, false).unwrap();
     std::thread::sleep(Duration::from_millis(200));
     let o = e.read_window(win.clone(), None).unwrap();
     assert!(o.contains("value=\"Hello, World! 123\""), "{o}");
-    let edit = id_of(&o, "Edit");
-    e.type_text(win.clone(), by_id(&edit), String::new(), false).unwrap(); // focuses the edit
+    let edit = id_of(&o, "Document");
+    e.type_text(win.clone(), by_id(&edit), String::new(), false, false).unwrap(); // focuses the edit
     // The classic EDIT control has no Ctrl+A; select with Shift+Ctrl+Home instead.
     e.press_keys(win.clone(), "ctrl+end shift+ctrl+home backspace".into(), 1).unwrap();
-    e.type_text(win.clone(), Target::default(), "abc\ndef".into(), false).unwrap();
+    e.type_text(win.clone(), Target::default(), "abc\ndef".into(), false, false).unwrap();
     std::thread::sleep(Duration::from_millis(200));
     let o = e.read_window(win.clone(), None).unwrap();
     assert!(o.contains("value=\"abc\\ndef\""), "{o}");
 
     // replace without the keyboard
-    let edit = id_of(&o, "Edit");
-    e.type_text(win.clone(), by_id(&edit), "replaced".into(), true).unwrap();
+    let edit = id_of(&o, "Document");
+    e.type_text(win.clone(), by_id(&edit), "replaced".into(), true, false).unwrap();
     assert!(e.read_window(win.clone(), None).unwrap().contains("value=\"replaced\""));
 
     // press by name (no mouse), click by id (mouse), click by screenshot pixels (mouse)
@@ -234,7 +234,7 @@ fn run_steps_runs_in_order_and_stops_at_the_first_failure() {
     let e = Engine::start(Config { log_actions: false, confirm_words: vec![], allow_own_windows: true, ..Config::default() })
         .unwrap();
     let outline = e.read_window(win.clone(), None).unwrap();
-    let edit = id_of(&outline, "Edit");
+    let edit = id_of(&outline, "Document");
     let before = CLICKS.load(Ordering::SeqCst);
 
     // Every step runs, in order, ids from the earlier read still work, and a read at the end sees the result.
@@ -360,13 +360,13 @@ fn held_ctrl_pauses_typing_and_interrupts_end_actions() {
     let tw = spawn_window();
     let win = format!("0x{:X}", tw.hwnd);
     let e = Engine::start(Config { log_actions: false, confirm_words: vec![], allow_own_windows: true, ..Config::default() }).unwrap();
-    let edit = id_of(&e.read_window(win.clone(), None).unwrap(), "Edit");
+    let edit = id_of(&e.read_window(win.clone(), None).unwrap(), "Document");
     let text = "the quick brown fox jumps over the lazy dog, then naps";
 
     // Ctrl goes down partway through: typing waits for it, and every letter still arrives.
     let t0 = std::time::Instant::now();
     let (e2, w2, id2) = (e.clone(), win.clone(), edit.clone());
-    let typing = std::thread::spawn(move || e2.type_text(w2, by_id(&id2), text.into(), false));
+    let typing = std::thread::spawn(move || e2.type_text(w2, by_id(&id2), text.into(), false, false));
     std::thread::sleep(Duration::from_millis(800));
     ctrl(false);
     std::thread::sleep(Duration::from_millis(1500));
@@ -410,4 +410,43 @@ fn held_ctrl_pauses_typing_and_interrupts_end_actions() {
     assert_eq!(CLICKS.load(Ordering::SeqCst), before + 1);
 
     e.close_window(win).unwrap();
+}
+
+#[test]
+#[ignore = "drives the real desktop; run with --ignored"]
+fn background_typing_leaves_the_front_window_alone() {
+    let front = || unsafe { GetForegroundWindow().0 as isize };
+    let a = spawn_window();
+    let win = format!("0x{:X}", a.hwnd);
+    let b = spawn_window(); // opens in front of the first
+    let b_win = format!("0x{:X}", b.hwnd);
+    let e = Engine::start(Config { log_actions: false, confirm_words: vec![], allow_own_windows: true, ..Config::default() }).unwrap();
+    e.focus_window(b_win.clone()).unwrap();
+    let edit = id_of(&e.read_window(win.clone(), None).unwrap(), "Document");
+
+    // Two calls, the second without naming the control: both land, in order, at the cursor.
+    let out = e.type_text(win.clone(), by_id(&edit), "one\nবাংলা 😀".into(), false, false).unwrap();
+    assert!(out.contains("in the background"), "{out}");
+    let out = e.type_text(win.clone(), Target::default(), " two".into(), false, false).unwrap();
+    assert!(out.contains("in the background"), "{out}");
+    assert_eq!(front(), b.hwnd, "the front window must stay in front");
+    let o = e.read_window(win.clone(), None).unwrap();
+    assert!(o.contains("value=\"one\\nবাংলা 😀 two\""), "{o}");
+
+    // Keys after it go to that same control, though it never had focus.
+    e.press_keys(win.clone(), "backspace".into(), 4).unwrap();
+    assert_eq!(front(), a.hwnd);
+    std::thread::sleep(Duration::from_millis(150));
+    let o = e.read_window(win.clone(), None).unwrap();
+    assert!(o.contains("value=\"one\\nবাংলা 😀\""), "{o}");
+
+    // real_keys always uses the front window.
+    e.focus_window(b_win.clone()).unwrap();
+    let edit = id_of(&o, "Document");
+    let out = e.type_text(win.clone(), by_id(&edit), "x".into(), false, true).unwrap();
+    assert!(!out.contains("background"), "{out}");
+    assert_eq!(front(), a.hwnd);
+
+    e.close_window(win).unwrap();
+    e.close_window(b_win).unwrap();
 }

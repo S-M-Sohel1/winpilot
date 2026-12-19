@@ -19,7 +19,7 @@ desktop app (Phase 2) works with typed and spoken tasks.
 | `list_windows` | Open windows, front-most first: handle, process, title, position |
 | `read_window` | A window's controls as an indented text outline, each with an id like `e12` |
 | `press` | Press a button, menu item, checkbox, tab, list item or link, by id or name |
-| `type_text` | Type into a window or a specific field, or replace a field's value directly |
+| `type_text` | Type into a window or a specific field, in the background where the app allows; or replace a field's value directly |
 | `press_keys` | Keys and shortcuts: `enter`, `ctrl+s`, `alt+f4`, `ctrl+a delete`, arrows, F-keys |
 | `click` | Real mouse click on a control or on x,y from a screenshot; right and double clicks |
 | `scroll` | Scroll a list, page or document; UI Automation first, mouse wheel otherwise |
@@ -33,6 +33,12 @@ desktop app (Phase 2) works with typed and spoken tasks.
 Text first: agents read controls as text, which is fast, cheap in tokens and works with
 text-only models. `press` uses UI Automation patterns and never moves your mouse unless a
 control has no other way to be pressed.
+
+**Background typing:** when an agent names a field in a window that isn't in front, winpilot tries to
+put the text in without bringing the window up, then reads it back to check. This works for most
+classic Windows text boxes and for empty one-line fields in other apps and Chromium browsers.
+Everything else, including chat boxes and password fields, gets real key presses in the front window.
+`background_typing = false` turns it off.
 
 ## Safety
 
@@ -59,7 +65,7 @@ step. **Stop**, saying "stop", or Esc twice ends a task.
 
 You can talk while it works: hold the talk key, or type in the bar, to change or add to the running
 task. Actions pause while you hold the key. Prefer speaking if the task is typing into another
-window, since winpilot brings that window to the front.
+window: where background typing isn't possible, winpilot brings that window to the front.
 
 Tasks can build on each other: after "open Notepad and write a shopping list", just say "add milk".
 The app remembers up to 8 recent tasks, in memory only, and sends them to the model along with the

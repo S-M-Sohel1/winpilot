@@ -23,6 +23,8 @@ pub struct Config {
     /// milliseconds so you can see what winpilot is about to use. 0 turns markers off.
     /// Env var `WINPILOT_MARKER_MS` overrides it.
     pub marker_ms: u64,
+    /// Type without bringing the window to the front where the control allows it.
+    pub background_typing: bool,
     /// Let winpilot see its own process's windows. Off normally, so an agent can't answer
     /// winpilot's own confirm popups. Tests turn it on; it can't be set from the config file.
     #[serde(skip)]
@@ -39,6 +41,7 @@ impl Default for Config {
             max_read_items: 400,
             type_delay_ms: 15,
             marker_ms: 350,
+            background_typing: true,
             allow_own_windows: false,
         }
     }

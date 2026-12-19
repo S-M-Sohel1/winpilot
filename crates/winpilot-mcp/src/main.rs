@@ -50,9 +50,13 @@ struct TypeTextArgs {
     /// Narrows a name search to one control type, like Edit or Document.
     control_type: Option<String>,
     /// true: replace the control's whole value directly, without the keyboard (needs id or name).
-    /// false (default): type with the keyboard at the cursor; the window comes to the front.
+    /// false (default): type at the cursor.
     #[serde(default)]
     replace: bool,
+    /// true: always press real keys in the front window. Try it if the app didn't react to text
+    /// typed in the background.
+    #[serde(default)]
+    real_keys: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -174,14 +178,15 @@ impl WinPilot {
     }
 
     #[tool(
-        description = "Type text into a window, optionally into a specific control. Keyboard typing brings the \
-                       window to the front and stops if focus moves or the user presses Esc twice. \
+        description = "Type text into a window, optionally into a specific control. Naming a control lets it happen in the \
+                       background where the app allows; otherwise real keys are used, which brings the window to the \
+                       front and stops if focus moves or the user presses Esc twice. \
                        replace=true sets a field's whole value directly instead. Password fields ask the user first."
     )]
     async fn type_text(&self, Parameters(a): Parameters<TypeTextArgs>) -> CallToolResult {
         let e = self.engine.clone();
         let t = Target { id: a.id, name: a.name, control_type: a.control_type };
-        call(move || e.type_text(a.window, t, a.text, a.replace)).await
+        call(move || e.type_text(a.window, t, a.text, a.replace, a.real_keys)).await
     }
 
     #[tool(description = "Bring a window to the front (restores it if minimized).")]

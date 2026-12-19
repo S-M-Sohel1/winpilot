@@ -127,10 +127,12 @@ pub fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "type_text",
-            description: "Type text into a window, optionally into a control first (id/name). \\n is Enter. \
-                          replace=true sets a field's whole value instead of typing.",
+            description: "Type text into a window, optionally into a control first (id/name). \\n is Enter. Naming a control \
+                          lets it happen in the background where the app allows, without bringing the window to the front. \
+                          replace=true sets a field's whole value instead of typing. real_keys=true always uses the \
+                          keyboard: try it if the app didn't react to background text.",
             parameters: object(
-                json!({ "window": window(), "text": { "type": "string" }, "replace": { "type": "boolean" } }),
+                json!({ "window": window(), "text": { "type": "string" }, "replace": { "type": "boolean" }, "real_keys": { "type": "boolean" } }),
                 target_props(),
                 &["window", "text"],
             ),
@@ -240,7 +242,8 @@ impl Engine {
             "press" => text(s(args, "window").and_then(|w| self.press(w, target(args)))),
             "type_text" => text(s(args, "window").and_then(|w| {
                 let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
-                self.type_text(w, target(args), s(args, "text")?, replace)
+                let real_keys = args.get("real_keys").and_then(Value::as_bool).unwrap_or(false);
+                self.type_text(w, target(args), s(args, "text")?, replace, real_keys)
             })),
             "press_keys" => text(s(args, "window").and_then(|w| {
                 self.press_keys(w, s(args, "keys")?, opt_u(args, "repeat").unwrap_or(1) as u32)

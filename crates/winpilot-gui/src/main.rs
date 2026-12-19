@@ -448,6 +448,7 @@ fn main() -> Result<()> {
     }
 
     tracing::info!("winpilot-gui started");
+    slint::invoke_from_event_loop(hotkey::release_raw_input)?;
     slint::run_event_loop_until_quit()?;
     drop(rt);
     Ok(())

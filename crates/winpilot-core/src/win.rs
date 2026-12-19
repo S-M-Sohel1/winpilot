@@ -4,7 +4,7 @@ use crate::config::norm_process;
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 use std::ffi::c_void;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
     GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
-    ShowWindow, WS_EX_TOOLWINDOW,
+    ShowWindow, WS_EX_TOOLWINDOW, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -189,6 +189,15 @@ pub fn foreground_root() -> isize {
         let root = GetAncestor(fg, GA_ROOT);
         if root.0.is_null() { fg.0 as isize } else { root.0 as isize }
     }
+}
+
+/// Whether `w` is what the user sees at the middle of `r`.
+pub fn on_top_at_center(w: &WindowInfo, r: RECT) -> bool {
+    if r.right <= r.left || r.bottom <= r.top {
+        return false;
+    }
+    let pt = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+    unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) }.0 as isize == w.hwnd
 }
 
 /// Restores and activates a window. Returns whether it ended up in front.

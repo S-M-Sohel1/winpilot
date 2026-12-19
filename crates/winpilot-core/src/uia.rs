@@ -251,6 +251,12 @@ pub fn press(e: &IUIAutomationElement) -> Result<Pressed> {
     Ok(Pressed::NeedsClick)
 }
 
+/// The current value, unclipped. None if it has no value.
+pub fn raw_value(e: &IUIAutomationElement) -> Option<String> {
+    let p = pattern::<IUIAutomationValuePattern>(e, UIA_ValuePatternId)?;
+    unsafe { p.CurrentValue() }.ok().map(|b| b.to_string())
+}
+
 /// Replaces an element's whole value without the keyboard. Err if it has no writable value.
 pub fn set_value(e: &IUIAutomationElement, text: &str) -> Result<()> {
     let p = pattern::<IUIAutomationValuePattern>(e, UIA_ValuePatternId)

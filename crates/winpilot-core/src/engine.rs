@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::control::Control;
 use crate::uia::{self, Pressed};
 use crate::win::{self, WindowInfo};
-use crate::{apps, capture, keys, input, log, marker, stop};
+use crate::{apps, background, capture, keys, input, log, marker, stop};
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -14,7 +14,7 @@ use std::sync::{Arc, mpsc};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationScrollPattern, IUIAutomationTreeWalker,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationScrollPattern, IUIAutomationTreeWalker,
     IUIAutomationWindowPattern, ScrollAmount, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
     ScrollAmount_SmallIncrement, UIA_ScrollPatternId, UIA_WindowPatternId,
 };
@@ -22,7 +22,7 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetP
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetWindowThreadProcessId, IDYES, IsWindow, MB_DEFBUTTON2, PostMessageW, WM_CLOSE, WindowFromPoint, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
 };
-use windows::core::HSTRING;
+use windows::core::{HSTRING, Interface};
 
 /// Which control to act on: an `id` from the last `read_window` of that window, or a `name`
 /// (exact match preferred, then partial), optionally narrowed by control type.
@@ -150,9 +150,10 @@ impl Engine {
         self.run(move |c| c.press(&window, &target))
     }
 
-    /// Types text into the window, optionally into a specific control first.
-    pub fn type_text(&self, window: String, target: Target, text: String, replace: bool) -> Result<String> {
-        self.run(move |c| c.type_text(&window, &target, &text, replace))
+    /// Types text into the window, optionally into a specific control first. Uses the background
+    /// where possible; `real_keys` always presses real keys in the front window.
+    pub fn type_text(&self, window: String, target: Target, text: String, replace: bool, real_keys: bool) -> Result<String> {
+        self.run(move |c| c.type_text(&window, &target, &text, replace, real_keys))
     }
 
     /// Brings a window to the front.
@@ -197,6 +198,13 @@ pub struct Screenshot {
     pub text: String,
 }
 
+struct Unfocused {
+    hwnd: isize,
+    element: IUIAutomationElement,
+    /// The value typing left there through UI Automation; more typing continues at its end.
+    filled: Option<String>,
+}
+
 pub struct Ctx {
     auto: IUIAutomation,
     walker: IUIAutomationTreeWalker,
@@ -204,6 +212,8 @@ pub struct Ctx {
     tree_request: Option<IUIAutomationCacheRequest>,
     config: Config,
     control: Arc<Control>,
+    /// The window and control last filled without giving it focus. The next keys are meant for it.
+    unfocused: Option<Unfocused>,
     cache_hwnd: isize,
     cache: Vec<IUIAutomationElement>,
     /// The last read_window of `cache_hwnd`, one line per control without ids: the baseline for
@@ -269,10 +279,14 @@ fn diff_lines<'a>(old: &'a [String], new: &'a [String]) -> (Vec<&'a String>, Vec
 
 impl Ctx {
     fn new(config: Config, control: Arc<Control>) -> Result<Self> {
-        let auto: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
+        // The newer object can act on a control without focusing it.
+        let auto: IUIAutomation = unsafe {
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))?
+        };
         let walker = unsafe { auto.ControlViewWalker()? };
         let tree_request = uia::tree_request(&auto).ok();
-        Ok(Self { auto, walker, tree_request, config, control, cache_hwnd: 0, cache: Vec::new(), last_lines: Vec::new(), shots: HashMap::new() })
+        Ok(Self { auto, walker, tree_request, config, control, unfocused: None, cache_hwnd: 0, cache: Vec::new(), last_lines: Vec::new(), shots: HashMap::new() })
     }
 
     fn log(&self, action: &str, detail: serde_json::Value) {
@@ -660,6 +674,7 @@ impl Ctx {
 
     fn press(&mut self, spec: &str, t: &Target) -> Result<String> {
         self.check_not_stopped()?;
+        self.unfocused = None;
         if t.is_empty() {
             bail!("give an id (from read_window) or a name");
         }
@@ -702,10 +717,17 @@ impl Ctx {
         Ok(format!("{how} {label} in {}", w.process))
     }
 
-    fn type_text(&mut self, spec: &str, t: &Target, text: &str, replace: bool) -> Result<String> {
+    fn type_text(&mut self, spec: &str, t: &Target, text: &str, replace: bool, real_keys: bool) -> Result<String> {
         self.check_not_stopped()?;
         let w = self.window(spec)?;
-        let target = if t.is_empty() { None } else { Some(self.find(&w, t)?) };
+        let last = self.take_unfocused(&w);
+        let (target, filled) = if t.is_empty() {
+            last.map_or((None, None), |u| (Some(u.element), u.filled))
+        } else {
+            let e = self.find(&w, t)?;
+            let same = last.filter(|u| unsafe { self.auto.CompareElements(&u.element, &e) }.is_ok_and(|b| b.as_bool()));
+            (Some(e), same.and_then(|u| u.filled))
+        };
         let label = match &target {
             Some(e) => {
                 let n = uia::node(e)?;
@@ -719,16 +741,45 @@ impl Ctx {
             self.guard_password(&w, e, &label)?;
             self.mark(uia::node(e)?.rect, marker::Shape::Box);
             self.check_not_stopped()?;
-            uia::set_value(e, text)?;
+            let quiet = self.config.background_typing && !real_keys && win::foreground_root() != w.hwnd;
+            match if quiet { self.without_focus(|| uia::set_value(e, text)) } else { None } {
+                Some(done) => done?,
+                None => uia::set_value(e, text)?,
+            }
+            self.unfocused = Some(Unfocused { hwnd: w.hwnd, element: e.clone(), filled: None });
             self.log("set_value", json!({ "window": w.summary(), "control": label, "chars": text.chars().count() }));
             return Ok(format!("set {label} to the text ({} chars)", text.chars().count()));
         }
 
+        if let Some(e) = &target
+            && self.config.background_typing
+            && !real_keys
+            && win::foreground_root() != w.hwnd
+        {
+            let n = uia::node(e)?;
+            // Behind another window, the outline would point at the wrong thing.
+            if win::on_top_at_center(&w, n.rect) {
+                self.mark(n.rect, marker::Shape::Box);
+                self.check_not_stopped()?;
+            }
+            let typed = self.without_focus(|| background::type_text(e, &n, text, filled.as_deref())).unwrap_or(Ok(background::Typed::NotPossible))?;
+            let now_filled = if let background::Typed::Yes(v) = &typed { v.clone() } else { None };
+            if !matches!(typed, background::Typed::NotPossible) {
+                self.unfocused = Some(Unfocused { hwnd: w.hwnd, element: e.clone(), filled: now_filled });
+                let chars = text.chars().count();
+                self.log("type", json!({ "window": w.summary(), "control": label, "chars": chars, "background": true }));
+                let note = match typed {
+                    background::Typed::Differs(now) => format!("; the control changed it, and now holds \"{now}\""),
+                    _ => String::new(),
+                };
+                return Ok(format!("typed {chars} chars into {label} in {} in the background{note}", w.process));
+            }
+        }
         if !win::bring_to_front(w.handle()) {
             bail!("couldn't bring {} to the front to type; ask the user to click it", w.process);
         }
         if let Some(e) = &target {
-            unsafe { e.SetFocus() }.map_err(|err| anyhow!("couldn't focus {label}: {err}"))?;
+            self.focus(e).map_err(|err| anyhow!("couldn't focus {label}: {err}"))?;
         }
         std::thread::sleep(std::time::Duration::from_millis(60));
         let focused = unsafe { self.auto.GetFocusedElement() }.ok();
@@ -744,6 +795,9 @@ impl Ctx {
         }
         let hwnd = w.hwnd;
         let thread = unsafe { GetWindowThreadProcessId(w.handle(), None) };
+        if let (Some(e), Some(_)) = (&target, &filled) {
+            self.cursor_to_end(&w, e, filled.as_deref())?;
+        }
         let total = text.chars().count();
         let mut typed = 0;
         input::type_text(text, thread, self.config.type_delay_ms, || {
@@ -756,6 +810,50 @@ impl Ctx {
         })?;
         self.log("type", json!({ "window": w.summary(), "control": label, "chars": text.chars().count() }));
         Ok(format!("typed {} chars into {label} in {}", text.chars().count(), w.process))
+    }
+
+    /// Runs `f` with UI Automation's habit of focusing a control before acting on it turned off:
+    /// that would bring the window to the front. None if this Windows can't turn it off.
+    fn without_focus<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        let auto: IUIAutomation2 = self.auto.cast().ok()?;
+        unsafe { auto.SetAutoSetFocus(false) }.ok()?;
+        let r = f();
+        let _ = unsafe { auto.SetAutoSetFocus(true) };
+        Some(r)
+    }
+
+    /// The control last filled in `w` without focus, if nothing else was used since.
+    fn take_unfocused(&mut self, w: &WindowInfo) -> Option<Unfocused> {
+        self.unfocused.take().filter(|u| u.hwnd == w.hwnd && uia::node(&u.element).is_ok())
+    }
+
+    /// Focuses a control and waits until it says it has the focus. Browsers take a moment after
+    /// their window comes to the front, and lose keys sent before that.
+    fn focus(&self, e: &IUIAutomationElement) -> Result<()> {
+        unsafe { e.SetFocus() }?;
+        for _ in 0..25 {
+            if unsafe { e.CurrentHasKeyboardFocus() }.is_ok_and(|b| b.as_bool()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    /// After a background fill the cursor may still be at the start; typing would have left it at
+    /// the end. Only if the field still holds what was filled in.
+    fn cursor_to_end(&self, w: &WindowInfo, e: &IUIAutomationElement, filled: Option<&str>) -> Result<()> {
+        if filled.is_none() || uia::raw_value(e).as_deref() != filled {
+            return Ok(());
+        }
+        self.wait_for_free_keys()?;
+        if win::foreground_root() != w.hwnd {
+            bail!("focus moved to another window, so nothing was typed");
+        }
+        for c in keys::parse("end")? {
+            keys::send(&c, self.config.type_delay_ms.max(20))?;
+        }
+        Ok(())
     }
 
     fn guard_password(&self, w: &WindowInfo, e: &IUIAutomationElement, label: &str) -> Result<()> {
@@ -809,8 +907,15 @@ impl Ctx {
         let combos = keys::parse(keys_spec)?;
         let repeat = repeat.clamp(1, 50);
         let w = self.window(spec)?;
+        let unfocused = self.take_unfocused(&w);
         self.front(&w)?;
+        if let Some(u) = &unfocused {
+            self.focus(&u.element).map_err(|err| anyhow!("couldn't focus the control that was typed into, so no keys were sent: {err}"))?;
+        }
         std::thread::sleep(std::time::Duration::from_millis(40));
+        if let Some(u) = &unfocused {
+            self.cursor_to_end(&w, &u.element, u.filled.as_deref())?;
+        }
         // Delete etc. in a text field is editing; elsewhere (a file list) it may destroy something.
         let in_text = unsafe { self.auto.GetFocusedElement() }
             .ok()
@@ -842,6 +947,7 @@ impl Ctx {
 
     fn click(&mut self, spec: &str, t: &Target, point: Option<(f64, f64)>, button: Option<&str>, double: bool) -> Result<String> {
         self.check_not_stopped()?;
+        self.unfocused = None;
         let button = input::Button::parse(button)?;
         let w = self.window(spec)?;
         let elem = if t.is_empty() { None } else { Some(self.find(&w, t)?) };

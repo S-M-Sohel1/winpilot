@@ -4,6 +4,7 @@
 //! Callers use its blocking methods; each returns compact text meant for an AI agent.
 
 mod apps;
+mod background;
 mod capture;
 pub mod config;
 mod control;
