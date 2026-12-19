@@ -62,17 +62,23 @@ Based on a review of similar projects (CursorTouch Windows-MCP, Terminator, Stor
 1. [x] Several steps per call: `run_steps` runs up to 25 actions (plus `wait`), checks every step before running any, stops at the first failure, decline or Esc twice. In MCP and the app's planner. Desktop test + MCP check: 4 actions in one call, ~1.5 s.
 2. [x] wait_for (moved up for long-running agent tasks): changes (diff against the last read, fresh ids), appears, disappears, enabled, text, window, window_closed; polls 4×/s, default 10 s, max 300 s; timeout is an error. Also a run_steps step. Desktop test + MCP check.
 3. [~] Faster tree reads: done for whole-tree reads via one UI Automation cache request (fallback to the old walk). Calculator 431→104 ms, Settings 515→195 ms, test window 1.35→0.25 s, identical output. Still to measure: Explorer and other big windows.
-4. [ ] Background typing: set text without bringing the window to the front where the app allows it.
-5. [ ] OCR fallback: Windows' built-in OCR to read and click text in apps with poor UI Automation.
-6. [ ] Electron/Chromium apps: full control trees for VS Code, Slack, Teams, Discord, WhatsApp desktop; better web pages in Chrome/Edge.
-7. [ ] Safety attack tests: a scripted hostile agent tries to answer winpilot's popup, inject Esc, reach blocked apps; all must fail.
-8. [ ] Speech hints: open window, app and button names sent as the transcription `prompt`; optional language setting (Auto/Bangla/English). The heard text is shown in the risky-action popup.
+4. [x] Follow-up memory: the app keeps the conversation between tasks, so "now make it blue" or "yes" works. In RAM only; forgotten on New, after 30 idle minutes, or when the model changes. Unit tests + app end-to-end check with a fake model.
+5. [ ] Talk while it works: new speech or text redirects the running task instead of being refused.
+6. [ ] Background typing: set text without bringing the window to the front where the app allows it.
+7. [ ] Small status bubble: replaces the large bar while a task runs.
+8. [ ] Clipboard, drag, and saving a screenshot to a file: for moving calendar events and attaching pictures.
+9. [ ] OCR fallback: Windows' built-in OCR to read and click text in apps with poor UI Automation.
+10. [ ] Electron/Chromium apps: full control trees for VS Code, Slack, Teams, Discord, WhatsApp desktop; better web pages in Chrome/Edge.
+11. [ ] Safety attack tests: a scripted hostile agent tries to answer winpilot's popup, inject Esc, reach blocked apps; all must fail.
+12. [ ] Speech hints: open window, app and button names sent as the transcription `prompt`; optional language setting (Auto/Bangla/English). The heard text is shown in the risky-action popup.
+13. [ ] Hands-free listening: optional, off by default (open microphone: privacy and API cost).
+- From the Skydive launch video: items 4, 5, 7, 8 and 13. Left out on purpose: camera input, and gestures or sounds that send things (a stray noise could send an email).
 - Later: verify after each action; Bangla-English cross-script name matching (needs ~200 spelling pairs and ~30 recorded commands); Bangla typing tests (~30 test strings across Notepad, Word, Chrome); competitor benchmark (~20 tasks).
 
 ## Later
 - Offline Whisper option (`whisper-rs`, small model; no NVIDIA GPU here).
 - Voice into Claude Code (/voice now; Channels needs a dev flag) and opencode (`opencode serve` API); personal use.
-- Drag-and-drop, action recording, MSI installer.
+- Action recording, MSI installer.
 
 ## Open-source prep
 - README with safety notes ("controls your computer, use at your own risk"), setup, MCP config examples, third-party license list.

@@ -5,6 +5,7 @@
 
 mod agent;
 mod hotkey;
+mod memory;
 mod secrets;
 mod settings;
 mod ui;
@@ -114,11 +115,12 @@ fn main() -> Result<()> {
     }
     let cancel = Arc::new(AtomicBool::new(false));
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let memory = Arc::new(Mutex::new(memory::Memory::default()));
 
     // Run a task.
     {
         let weak = bar.as_weak();
-        let (settings, cancel, log, engine) = (settings.clone(), cancel.clone(), log.clone(), engine.clone());
+        let (settings, cancel, log, engine, memory) = (settings.clone(), cancel.clone(), log.clone(), engine.clone(), memory.clone());
         let handle = rt.handle().clone();
         bar.on_run(move |task| {
             let task = task.trim().to_string();
@@ -140,6 +142,7 @@ fn main() -> Result<()> {
                 max_steps: s.max_steps,
                 engine: engine.clone(),
                 cancel: cancel.clone(),
+                memory: memory.clone(),
             };
             let (weak, log) = (weak.clone(), log.clone());
             handle.spawn(async move {
@@ -172,12 +175,25 @@ fn main() -> Result<()> {
                             }
                             if done {
                                 bar.set_busy(false);
+                                bar.set_follow_up(true);
                                 bar.set_task("".into());
                             }
                         });
                     })
                     .await;
             });
+        });
+    }
+    {
+        let (weak, log) = (bar.as_weak(), log.clone());
+        bar.on_new_conversation(move || {
+            memory.lock().unwrap().clear();
+            log.lock().unwrap().clear();
+            if let Some(bar) = weak.upgrade() {
+                bar.set_follow_up(false);
+                bar.set_log("".into());
+                bar.set_status("Fresh start: earlier tasks are forgotten.".into());
+            }
         });
     }
     {

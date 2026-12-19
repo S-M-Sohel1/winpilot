@@ -18,9 +18,12 @@ slint::slint! {
         in property <string> log;
         in property <bool> busy;
         in property <bool> listening;
+        // true once there's an earlier task to follow up on
+        in property <bool> follow-up;
         // set by the hotkey thread
         callback run(string);
         callback stop();
+        callback new-conversation();
         callback open-settings();
         callback hide-bar();
         callback drag(length, length);
@@ -51,7 +54,7 @@ slint::slint! {
                 }
                 LineEdit {
                     accessible-label: "Task";
-                    placeholder-text: "Type a task and press Enter";
+                    placeholder-text: root.follow-up ? "Follow up, or press New" : "Type a task and press Enter";
                     text <=> root.task;
                     enabled: !root.busy;
                     accepted(t) => { root.run(t); }
@@ -62,6 +65,7 @@ slint::slint! {
                         if (root.busy) { root.stop(); } else { root.run(root.task); }
                     }
                 }
+                Button { text: "New"; enabled: !root.busy && root.follow-up; clicked => { root.new-conversation(); } }
                 Button { text: "Settings"; clicked => { root.open-settings(); } }
                 Button { text: "—"; clicked => { root.hide-bar(); } }
             }

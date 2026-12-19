@@ -3,10 +3,12 @@
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use winpilot_core::{Engine, tools};
+
+use crate::memory::{Memory, Outcome};
 
 const SYSTEM: &str = "You control a Windows PC for the user through tools. Work step by step:
 1. Find the window with list_windows, or open the app with open_app.
@@ -15,7 +17,9 @@ const SYSTEM: &str = "You control a Windows PC for the user through tools. Work 
 4. After anything that changes the screen, read_window again before the next step.
 5. When you already know several actions in a row (e.g. type then press Enter), do them in one run_steps call.
 Rules:
-- Do only what the user asked. Don't close windows or tabs you didn't open for this task.
+- Do only what the user asked. Don't close windows or tabs you didn't open in this conversation.
+- The newest message may follow up on earlier ones (\"now make it blue\", \"yes\"): use them to understand it, but don't repeat finished work.
+- The screen may have changed since earlier messages, and old ids may be wrong: read_window again before acting.
 - If a tool result says the user stopped or declined, stop at once and say so.
 - If you're unsure what the user means, stop and ask in your final reply.
 - When done, reply with one or two short sentences for the user, in the language they used.";
@@ -37,6 +41,17 @@ pub struct Agent {
     pub max_steps: u32,
     pub engine: Engine,
     pub cancel: Arc<AtomicBool>,
+    /// Earlier tasks in this conversation.
+    pub memory: Arc<Mutex<Memory>>,
+}
+
+/// Why a task ended without the model's own final reply.
+enum Halt {
+    /// Declined or stopped from inside a tool; shown as a normal result.
+    Tool(String),
+    /// Stop button, out of steps, or an internal error.
+    Stopped(anyhow::Error),
+    Api(anyhow::Error),
 }
 
 /// One-line summary of a tool call for the log.
@@ -103,42 +118,57 @@ impl Agent {
 
     /// Runs one task to completion, reporting progress through `report`.
     pub async fn run(&self, task: &str, report: impl Fn(Event)) {
-        match self.run_inner(task, &report).await {
-            Ok(answer) => report(Event::Done(answer)),
-            Err(e) => report(Event::Failed(format!("{e:#}"))),
-        }
-    }
-
-    async fn run_inner(&self, task: &str, report: &impl Fn(Event)) -> Result<String> {
         if self.api_key.is_empty() {
-            bail!("no API key for the model; add one in Settings");
+            return report(Event::Failed("no API key for the model; add one in Settings".into()));
         }
         if self.model.trim().is_empty() {
-            bail!("no model chosen; enter one in Settings");
+            return report(Event::Failed("no model chosen; enter one in Settings".into()));
         }
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(120)).build()?;
+        let source = format!("{} {}", self.base_url, self.model);
+        let mut messages = vec![json!({ "role": "system", "content": SYSTEM })];
+        messages.extend(self.memory.lock().unwrap().recall(&source, Instant::now()));
+        let start = messages.len();
+        messages.push(json!({ "role": "user", "content": task }));
+
+        let result = self.run_inner(&mut messages, &report).await;
+        let this_task = messages.split_off(start);
+        let (outcome, event) = match &result {
+            Ok(answer) => (Outcome::Finished(answer), Event::Done(answer.clone())),
+            Err(Halt::Tool(why)) => (Outcome::Stopped(why), Event::Done(why.clone())),
+            Err(Halt::Stopped(e)) => (Outcome::Stopped("the task was stopped or ran out of steps"), Event::Failed(format!("{e:#}"))),
+            Err(Halt::Api(e)) => {
+                let hint = if start > 1 { " (if this keeps happening, press New to start fresh)" } else { "" };
+                (Outcome::ApiFailed, Event::Failed(format!("{e:#}{hint}")))
+            }
+        };
+        self.memory.lock().unwrap().remember(this_task, outcome, Instant::now());
+        report(event);
+    }
+
+    /// Adds every message to `messages`, except the final reply, which it returns.
+    async fn run_inner(&self, messages: &mut Vec<Value>, report: &impl Fn(Event)) -> Result<String, Halt> {
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(120)).build().map_err(|e| Halt::Api(e.into()))?;
         let tool_defs: Value = tools::definitions()
             .into_iter()
             .filter(|d| self.vision || d.name != "screenshot")
             .map(|d| json!({ "type": "function", "function": { "name": d.name, "description": d.description, "parameters": d.parameters } }))
             .collect();
-        let mut messages = vec![json!({ "role": "system", "content": SYSTEM }), json!({ "role": "user", "content": task })];
 
         for _ in 0..self.max_steps.max(1) {
             if self.cancel.load(Ordering::Relaxed) {
-                bail!("stopped");
+                return Err(Halt::Stopped(anyhow!("stopped")));
             }
-            let msg = self.chat(&client, &messages, &tool_defs).await?;
+            let msg = self.chat(&client, messages, &tool_defs).await.map_err(Halt::Api)?;
             let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
-            messages.push(msg.clone());
             if calls.is_empty() {
                 let answer = msg["content"].as_str().unwrap_or("").trim().to_string();
                 return Ok(if answer.is_empty() { "Done.".into() } else { answer });
             }
+            messages.push(msg);
             let mut images = Vec::new();
             for call in calls {
                 if self.cancel.load(Ordering::Relaxed) {
-                    bail!("stopped");
+                    return Err(Halt::Stopped(anyhow!("stopped")));
                 }
                 let id = call["id"].as_str().unwrap_or("").to_string();
                 let name = call["function"]["name"].as_str().unwrap_or("").to_string();
@@ -149,7 +179,7 @@ impl Agent {
                 report(Event::Step(describe(&name, &args)));
                 let engine = self.engine.clone();
                 let (n2, a2) = (name.clone(), args.clone());
-                let out = tokio::task::spawn_blocking(move || engine.call_tool(&n2, &a2)).await?;
+                let out = tokio::task::spawn_blocking(move || engine.call_tool(&n2, &a2)).await.map_err(|e| Halt::Stopped(e.into()))?;
                 if out.is_error {
                     report(Event::Step(format!("  ↳ {}", out.text.lines().next().unwrap_or(""))));
                 }
@@ -159,7 +189,7 @@ impl Agent {
                     images.push(base64::engine::general_purpose::STANDARD.encode(jpeg));
                 }
                 if stopped {
-                    return Ok(out.text.lines().next().unwrap_or("Stopped.").to_string());
+                    return Err(Halt::Tool(out.text.lines().next().unwrap_or("Stopped.").to_string()));
                 }
             }
             // Images go in a user message: not every API accepts images inside tool results.
@@ -170,7 +200,7 @@ impl Agent {
                 ]}));
             }
         }
-        bail!("stopped after {} steps without finishing; try a smaller task or raise max steps", self.max_steps)
+        Err(Halt::Stopped(anyhow!("stopped after {} steps without finishing; say \"continue\", or raise max steps", self.max_steps)))
     }
 }
 

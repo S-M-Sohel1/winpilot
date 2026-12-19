@@ -55,6 +55,11 @@ talk key (Right Ctrl by default), say the task and let go. An AI model plans the
 the same actions as the MCP server, with the same safety rules. The log under the bar shows each
 step; **Stop** ends a task after the current step, and Esc twice stops it at once.
 
+Tasks can build on each other: after "open Notepad and write a shopping list", just say "add milk".
+The app remembers up to 8 recent tasks, in memory only, and sends them to the model along with the
+new one. Press **New** to start fresh; it also starts fresh after 30 idle minutes, when you change
+the model, or when you quit.
+
 It works with any OpenAI-compatible API:
 
 | Setting | Default | Notes |
