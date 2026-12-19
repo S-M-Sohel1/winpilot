@@ -54,9 +54,8 @@ slint::slint! {
                 }
                 LineEdit {
                     accessible-label: "Task";
-                    placeholder-text: root.follow-up ? "Follow up, or press New" : "Type a task and press Enter";
+                    placeholder-text: root.busy ? "Change or add something, then Enter" : root.follow-up ? "Follow up, or press New" : "Type a task and press Enter";
                     text <=> root.task;
-                    enabled: !root.busy;
                     accepted(t) => { root.run(t); }
                 }
                 Button {
@@ -70,7 +69,7 @@ slint::slint! {
                 Button { text: "—"; clicked => { root.hide-bar(); } }
             }
             Text {
-                text: root.status;
+                text: root.listening ? "Listening… release the key when you're done." : root.status;
                 color: #e6e6e6;
                 font-size: 12px;
                 wrap: word-wrap;

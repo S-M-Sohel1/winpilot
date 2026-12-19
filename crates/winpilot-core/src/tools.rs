@@ -267,7 +267,11 @@ impl Engine {
             })),
             "wait" => {
                 let ms = opt_u(args, "ms").unwrap_or(500).min(MAX_WAIT_MS);
-                std::thread::sleep(std::time::Duration::from_millis(ms));
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+                while std::time::Instant::now() < end && !stop::is_stopped() && !self.control.is_interrupted() {
+                    let left = end.saturating_duration_since(std::time::Instant::now());
+                    std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+                }
                 text(Ok(format!("waited {ms} ms")))
             }
             other => ToolOutput { text: format!("unknown tool \"{other}\""), jpeg: None, is_error: true },
@@ -306,6 +310,13 @@ impl Engine {
             let name = step["tool"].as_str().unwrap_or("");
             let empty = json!({});
             let step_args = step.get("args").unwrap_or(&empty);
+            while self.control.is_paused() && !stop::is_stopped() && !self.control.is_interrupted() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if self.control.is_interrupted() {
+                lines.push(format!("{}. {name}: not run, nor anything after it. Interrupted: the user said something new.", i + 1));
+                return fail(lines.join("\n"));
+            }
             if stop::is_stopped() {
                 lines.push(format!("{}. {name}: not run. {}", i + 1, stop::STOPPED_MSG));
                 return fail(lines.join("\n"));

@@ -348,3 +348,66 @@ fn wait_for_sees_changes_text_controls_and_windows() {
     closer.join().unwrap();
     assert!(out.contains("closed"), "{out}");
 }
+
+#[test]
+#[ignore = "drives the real desktop; run with --ignored"]
+fn held_ctrl_pauses_typing_and_interrupts_end_actions() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_RCONTROL, keybd_event};
+    let ctrl = |up: bool| unsafe {
+        let up = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+        keybd_event(VK_RCONTROL.0 as u8, 0, KEYEVENTF_EXTENDEDKEY | up, 0);
+    };
+    let tw = spawn_window();
+    let win = format!("0x{:X}", tw.hwnd);
+    let e = Engine::start(Config { log_actions: false, confirm_words: vec![], allow_own_windows: true, ..Config::default() }).unwrap();
+    let edit = id_of(&e.read_window(win.clone(), None).unwrap(), "Edit");
+    let text = "the quick brown fox jumps over the lazy dog, then naps";
+
+    // Ctrl goes down partway through: typing waits for it, and every letter still arrives.
+    let t0 = std::time::Instant::now();
+    let (e2, w2, id2) = (e.clone(), win.clone(), edit.clone());
+    let typing = std::thread::spawn(move || e2.type_text(w2, by_id(&id2), text.into(), false));
+    std::thread::sleep(Duration::from_millis(800));
+    ctrl(false);
+    std::thread::sleep(Duration::from_millis(1500));
+    let finished_while_held = typing.is_finished();
+    ctrl(true);
+    typing.join().unwrap().unwrap();
+    assert!(!finished_while_held, "typing must wait for Ctrl ({:?})", t0.elapsed());
+    std::thread::sleep(Duration::from_millis(200));
+    let o = e.read_window(win.clone(), None).unwrap();
+    assert!(o.contains(&format!("value=\"{text}\"")), "{o}");
+
+    // An interrupt ends a long wait and the steps after it, until resume.
+    let before = CLICKS.load(Ordering::SeqCst);
+    let c = e.control();
+    let c2 = c.clone();
+    let bg = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        c2.interrupt();
+    });
+    let t0 = std::time::Instant::now();
+    let out = e.run_steps(&json!({ "steps": [
+        { "tool": "wait_for", "args": { "window": win, "condition": "text", "text": "never", "timeout_ms": 20000 } },
+        { "tool": "press", "args": { "window": win, "name": "Press me" } }
+    ]}));
+    bg.join().unwrap();
+    assert!(out.is_error && out.text.contains("Interrupted"), "{}", out.text);
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    let press = json!({ "steps": [{ "tool": "press", "args": { "window": win, "name": "Press me" } }] });
+    assert!(e.run_steps(&press).is_error);
+    assert_eq!(CLICKS.load(Ordering::SeqCst), before);
+
+    // A pause holds the next step back; dropping it lets the step run.
+    c.resume();
+    let pause = c.pause();
+    let e2 = e.clone();
+    let run = std::thread::spawn(move || e2.run_steps(&press));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(CLICKS.load(Ordering::SeqCst), before, "paused steps must not run");
+    drop(pause);
+    assert!(!run.join().unwrap().is_error);
+    assert_eq!(CLICKS.load(Ordering::SeqCst), before + 1);
+
+    e.close_window(win).unwrap();
+}

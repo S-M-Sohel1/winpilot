@@ -5,6 +5,7 @@
 
 mod agent;
 mod hotkey;
+mod inbox;
 mod memory;
 mod secrets;
 mod settings;
@@ -116,11 +117,13 @@ fn main() -> Result<()> {
     let cancel = Arc::new(AtomicBool::new(false));
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
     let memory = Arc::new(Mutex::new(memory::Memory::default()));
+    let inbox = Arc::new(inbox::Inbox::new(engine.control()));
 
     // Run a task.
     {
         let weak = bar.as_weak();
         let (settings, cancel, log, engine, memory) = (settings.clone(), cancel.clone(), log.clone(), engine.clone(), memory.clone());
+        let inbox = inbox.clone();
         let handle = rt.handle().clone();
         bar.on_run(move |task| {
             let task = task.trim().to_string();
@@ -128,6 +131,18 @@ fn main() -> Result<()> {
                 return;
             }
             let Some(bar) = weak.upgrade() else { return };
+            bar.set_task("".into());
+            if bar.get_busy() {
+                if inbox::means_stop(&task) {
+                    bar.invoke_stop();
+                } else {
+                    tracing::info!(text = %task, "said while working");
+                    bar.set_status(format!("Got it: {task}").into());
+                    inbox.push(task);
+                }
+                return;
+            }
+            inbox.take(); // clears an old interrupt
             let s = settings.lock().unwrap().clone();
             cancel.store(false, Ordering::Relaxed);
             log.lock().unwrap().clear();
@@ -143,15 +158,19 @@ fn main() -> Result<()> {
                 engine: engine.clone(),
                 cancel: cancel.clone(),
                 memory: memory.clone(),
+                inbox: inbox.clone(),
             };
-            let (weak, log) = (weak.clone(), log.clone());
+            let (weak, log, inbox) = (weak.clone(), log.clone(), inbox.clone());
             handle.spawn(async move {
                 tracing::info!(task = %task, "task started");
                 agent
                     .run(&task, |event| {
+                        let esc = matches!(event, agent::Event::Halted(_));
                         let (status, line, done) = match event {
                             agent::Event::Step(s) => (None, Some(s), false),
                             agent::Event::Done(a) => (Some(a), None, true),
+                            agent::Event::Halted(s) => (Some(s), None, true),
+                            agent::Event::Heard(t) => (Some(format!("Working on: {t}")), Some(format!("you: {t}")), false),
                             agent::Event::Failed(e) => (Some(format!("Couldn't finish: {e}")), None, true),
                         };
                         if let Some(l) = &line {
@@ -168,6 +187,7 @@ fn main() -> Result<()> {
                             let start = lines.len().saturating_sub(LOG_LINES);
                             lines[start..].join("\n")
                         };
+                        let inbox = inbox.clone();
                         let _ = weak.upgrade_in_event_loop(move |bar| {
                             bar.set_log(text.into());
                             if let Some(s) = status {
@@ -176,7 +196,10 @@ fn main() -> Result<()> {
                             if done {
                                 bar.set_busy(false);
                                 bar.set_follow_up(true);
-                                bar.set_task("".into());
+                                // Said just as the task ended: that's the next task.
+                                if let Some(next) = inbox.take().filter(|_| !esc) {
+                                    bar.invoke_run(next.into());
+                                }
                             }
                         });
                     })
@@ -201,8 +224,9 @@ fn main() -> Result<()> {
         let weak = bar.as_weak();
         bar.on_stop(move || {
             cancel.store(true, Ordering::Relaxed);
+            inbox.stop();
             if let Some(bar) = weak.upgrade() {
-                bar.set_status("Stopping after the current step…".into());
+                bar.set_status("Stopping…".into());
             }
         });
     }
@@ -286,10 +310,12 @@ fn main() -> Result<()> {
         let vk = hotkey::parse(&settings.lock().unwrap().hotkey).unwrap_or(0);
         let events = hotkey::start(vk);
         let recorder = voice::Recorder::new();
+        let control = engine.control();
         let weak = bar.as_weak();
         let (settings, handle) = (settings.clone(), rt.handle().clone());
         std::thread::Builder::new().name("winpilot-voice".into()).spawn(move || {
-            let mut recording = false;
+            // Held from key down until the words are handed over; None when not recording.
+            let mut recording = None;
             let set = |weak: &slint::Weak<Bar>, listening: bool, status: Option<String>| {
                 let _ = weak.upgrade_in_event_loop(move |bar| {
                     bar.set_listening(listening);
@@ -302,16 +328,13 @@ fn main() -> Result<()> {
                 match ev {
                     hotkey::HotkeyEvent::Down => match recorder.start() {
                         Ok(()) => {
-                            recording = true;
-                            set(&weak, true, Some("Listening… release the key when you're done.".into()));
+                            recording = Some(control.pause());
+                            set(&weak, true, None);
                         }
                         Err(e) => set(&weak, false, Some(format!("Couldn't listen: {e:#}"))),
                     },
                     hotkey::HotkeyEvent::Up { held_ms, chord } => {
-                        if !recording {
-                            continue;
-                        }
-                        recording = false;
+                        let Some(pause) = recording.take() else { continue };
                         let clip = recorder.stop();
                         if chord || held_ms < MIN_HOLD_MS {
                             // A shortcut like ctrl+c, or a tap: not speech.
@@ -332,19 +355,19 @@ fn main() -> Result<()> {
                         handle.spawn(async move {
                             let key = api_key("WINPILOT_STT_API_KEY", secrets::Key::Stt).unwrap_or_default();
                             let result = voice::transcribe(&s.stt_base_url, &s.stt_model, &key, clip).await;
-                            let _ = weak.upgrade_in_event_loop(move |bar| match result {
-                                Ok(text) if text.trim().is_empty() => bar.set_status("Didn't catch that. Hold the key and speak.".into()),
-                                Ok(text) => {
-                                    tracing::info!(text = %text, "heard");
-                                    if bar.get_busy() {
-                                        bar.set_status(format!("Heard \"{text}\" but a task is running; stop it first.").into());
-                                    } else {
-                                        bar.set_task(text.clone().into());
-                                        let _ = bar.show();
+                            let _ = weak.upgrade_in_event_loop(move |bar| {
+                                match result {
+                                    Ok(text) if text.trim().is_empty() => bar.set_status("Didn't catch that. Hold the key and speak.".into()),
+                                    Ok(text) => {
+                                        tracing::info!(text = %text, "heard");
+                                        if !bar.get_busy() {
+                                            let _ = bar.show();
+                                        }
                                         bar.invoke_run(text.into());
                                     }
+                                    Err(e) => bar.set_status(format!("Couldn't transcribe: {e:#}").into()),
                                 }
-                                Err(e) => bar.set_status(format!("Couldn't transcribe: {e:#}").into()),
+                                drop(pause); // after the words are in, so no action slips between
                             });
                         });
                     }

@@ -1,6 +1,7 @@
 //! The engine: one COM thread that owns UI Automation and runs every action in order.
 
 use crate::config::Config;
+use crate::control::Control;
 use crate::uia::{self, Pressed};
 use crate::win::{self, WindowInfo};
 use crate::{apps, capture, keys, input, log, marker, stop};
@@ -9,7 +10,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::{
@@ -62,6 +63,8 @@ pub enum WaitFor {
 pub const WAIT_DEFAULT_MS: u64 = 10_000;
 pub const WAIT_MAX_MS: u64 = 300_000;
 const WAIT_POLL_MS: u64 = 250;
+/// How long to wait for the user to let go of Ctrl, Alt, Shift or Win.
+const KEYS_UP_MS: u64 = 20_000;
 /// Most changed lines reported.
 const WAIT_MAX_DIFF: usize = 40;
 
@@ -71,6 +74,7 @@ type Job = Box<dyn FnOnce(&mut Ctx) + Send>;
 #[derive(Clone)]
 pub struct Engine {
     tx: mpsc::Sender<Job>,
+    pub(crate) control: Arc<Control>,
 }
 
 impl Engine {
@@ -81,11 +85,13 @@ impl Engine {
         }
         stop::start_hook();
         let (tx, rx) = mpsc::channel::<Job>();
+        let control = Arc::new(Control::default());
+        let ctx_control = control.clone();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         std::thread::Builder::new().name("winpilot-uia".into()).spawn(move || {
             let ctx = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }
                 .context("COM init failed")
-                .and_then(|_| Ctx::new(config));
+                .and_then(|_| Ctx::new(config, ctx_control));
             match ctx {
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
@@ -101,7 +107,17 @@ impl Engine {
             }
         })?;
         ready_rx.recv().map_err(|_| anyhow!("engine thread died during start"))??;
-        Ok(Self { tx })
+        Ok(Self { tx, control })
+    }
+
+    /// Pauses or interrupts actions from outside.
+    pub fn control(&self) -> Arc<Control> {
+        self.control.clone()
+    }
+
+    /// Whether the user pressed Esc twice in the last few seconds.
+    pub fn user_stopped(&self) -> bool {
+        stop::is_stopped()
     }
 
     fn run<R: Send + 'static>(&self, f: impl FnOnce(&mut Ctx) -> Result<R> + Send + 'static) -> Result<R> {
@@ -187,6 +203,7 @@ pub struct Ctx {
     /// One cache request for whole-tree reads.
     tree_request: Option<IUIAutomationCacheRequest>,
     config: Config,
+    control: Arc<Control>,
     cache_hwnd: isize,
     cache: Vec<IUIAutomationElement>,
     /// The last read_window of `cache_hwnd`, one line per control without ids: the baseline for
@@ -251,11 +268,11 @@ fn diff_lines<'a>(old: &'a [String], new: &'a [String]) -> (Vec<&'a String>, Vec
 }
 
 impl Ctx {
-    fn new(config: Config) -> Result<Self> {
+    fn new(config: Config, control: Arc<Control>) -> Result<Self> {
         let auto: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
         let walker = unsafe { auto.ControlViewWalker()? };
         let tree_request = uia::tree_request(&auto).ok();
-        Ok(Self { auto, walker, tree_request, config, cache_hwnd: 0, cache: Vec::new(), last_lines: Vec::new(), shots: HashMap::new() })
+        Ok(Self { auto, walker, tree_request, config, control, cache_hwnd: 0, cache: Vec::new(), last_lines: Vec::new(), shots: HashMap::new() })
     }
 
     fn log(&self, action: &str, detail: serde_json::Value) {
@@ -276,6 +293,29 @@ impl Ctx {
             bail!(stop::STOPPED_MSG);
         }
         Ok(())
+    }
+
+    /// Call right before real keys or clicks: waits while the user is talking or holds Ctrl, Alt,
+    /// Shift or Win, which would turn our input into shortcuts.
+    fn wait_for_free_keys(&self) -> Result<()> {
+        let mut held_since = None;
+        loop {
+            self.check_not_stopped()?;
+            if self.control.is_interrupted() {
+                bail!("Interrupted: the user said something new");
+            }
+            if self.control.is_paused() {
+                held_since = None;
+            } else if input::modifier_held() {
+                let t = *held_since.get_or_insert_with(std::time::Instant::now);
+                if t.elapsed().as_millis() as u64 > KEYS_UP_MS {
+                    bail!("Ctrl, Alt, Shift or Win is being held down, so nothing more was sent; ask the user to let go of it");
+                }
+            } else {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     fn confirm(&self, message: &str) -> bool {
@@ -445,6 +485,9 @@ impl Ctx {
         let started = std::time::Instant::now();
         let tick = |this: &Self| -> Result<bool> {
             this.check_not_stopped()?;
+            if this.control.is_interrupted() {
+                bail!("Interrupted: the user said something new, so the wait ended early");
+            }
             if std::time::Instant::now() >= deadline {
                 return Ok(false);
             }
@@ -646,6 +689,7 @@ impl Ctx {
                 if !win::bring_to_front(w.handle()) {
                     bail!("{label} has no press action and the window couldn't be brought to the front for a click");
                 }
+                self.wait_for_free_keys()?;
                 let r = uia::node(&e)?.rect;
                 if r.right <= r.left || r.bottom <= r.top {
                     bail!("{label} has no press action and no on-screen position");
@@ -700,10 +744,11 @@ impl Ctx {
         }
         let hwnd = w.hwnd;
         let thread = unsafe { GetWindowThreadProcessId(w.handle(), None) };
+        let total = text.chars().count();
+        let mut typed = 0;
         input::type_text(text, thread, self.config.type_delay_ms, || {
-            if stop::is_stopped() {
-                bail!(stop::STOPPED_MSG);
-            }
+            self.wait_for_free_keys().map_err(|e| anyhow!("{e} (typed {typed} of {total} characters)"))?;
+            typed += 1;
             if win::foreground_root() != hwnd {
                 bail!("focus moved to another window, so typing stopped partway");
             }
@@ -782,7 +827,7 @@ impl Ctx {
         let gap = self.config.type_delay_ms.max(20);
         for _ in 0..repeat {
             for c in &combos {
-                self.check_not_stopped()?;
+                self.wait_for_free_keys()?;
                 if win::foreground_root() != w.hwnd {
                     bail!("focus moved to another window, so the keys stopped before {}", c.name);
                 }
@@ -844,7 +889,10 @@ impl Ctx {
             None => self.mark(marker::point(sx, sy), marker::Shape::Ring),
         }
         self.front(&w)?;
-        self.check_not_stopped()?;
+        self.wait_for_free_keys()?;
+        if win::foreground_root() != w.hwnd {
+            bail!("focus moved to another window, so nothing was clicked");
+        }
         input::click(sx, sy, button, double)?;
         let kind = format!("{}{}", if double { "double-" } else { "" }, match button {
             input::Button::Left => "clicked",
@@ -915,6 +963,7 @@ impl Ctx {
         let r = uia::node(&start)?.rect;
         let r = if r.right > r.left && r.bottom > r.top { r } else { capture::frame(w.handle()) };
         let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        self.wait_for_free_keys()?;
         input::wheel(cx, cy, if forward { amount as i32 } else { -(amount as i32) }, horizontal)?;
         self.log("scroll", json!({ "window": w.summary(), "wheel": true, "direction": direction, "amount": amount }));
         Ok(format!("turned the mouse wheel {direction} {amount} notches over {}; read the window again to check", w.process))

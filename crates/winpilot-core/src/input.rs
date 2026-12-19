@@ -4,12 +4,12 @@ use anyhow::{Result, bail};
 use std::mem::size_of;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
     MapVirtualKeyExW, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_RETURN,
-    VK_SHIFT, VK_TAB, VkKeyScanExW,
+    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_TAB, VkKeyScanExW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
@@ -32,6 +32,11 @@ pub(crate) fn send(inputs: &[INPUT]) -> Result<()> {
         bail!("Windows blocked the input (an elevated window or a secure desktop may be in front)");
     }
     Ok(())
+}
+
+/// Whether Ctrl, Alt, Shift or Win is down right now. Keys sent then would become shortcuts.
+pub fn modifier_held() -> bool {
+    [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
 }
 
 /// Key-down/up events for one chunk of text.
@@ -101,7 +106,7 @@ fn pause(ms: u64) {
 }
 
 /// Types text into the foreground window, which belongs to thread `target_thread`.
-/// `keep_going` runs every few characters and can abort.
+/// `keep_going` runs before every character; it can wait or abort.
 ///
 /// Characters on the target's keyboard layout are sent as real key presses, `key_delay_ms`
 /// apart, with Shift held around the key. Others go as Unicode packets followed by a longer
@@ -117,10 +122,8 @@ pub fn type_text(
     let caps_on = unsafe { GetKeyState(VK_CAPITAL.0 as i32) } & 1 != 0;
     let shift_scan = scan_code(VK_SHIFT.0, hkl);
     let mut buf = [0u8; 4];
-    for (i, ch) in text.chars().enumerate() {
-        if i % 8 == 0 {
-            keep_going()?;
-        }
+    for ch in text.chars() {
+        keep_going()?;
         match layout_key(ch, hkl, caps_on) {
             Some(k) => {
                 let vk = VIRTUAL_KEY(k.vk);

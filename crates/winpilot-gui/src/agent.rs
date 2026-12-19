@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use winpilot_core::{Engine, tools};
 
+use crate::inbox::Inbox;
 use crate::memory::{Memory, Outcome};
 
 const SYSTEM: &str = "You control a Windows PC for the user through tools. Work step by step:
@@ -19,6 +20,7 @@ const SYSTEM: &str = "You control a Windows PC for the user through tools. Work 
 Rules:
 - Do only what the user asked. Don't close windows or tabs you didn't open in this conversation.
 - The newest message may follow up on earlier ones (\"now make it blue\", \"yes\"): use them to understand it, but don't repeat finished work.
+- A message that starts with [While you were working] came in mid-task. It may change, add to or replace the task: follow it from where things are now. An interrupted action may be half done, so check.
 - The screen may have changed since earlier messages, and old ids may be wrong: read_window again before acting.
 - If a tool result says the user stopped or declined, stop at once and say so.
 - If you're unsure what the user means, stop and ask in your final reply.
@@ -31,6 +33,10 @@ pub enum Event {
     /// The model's final reply.
     Done(String),
     Failed(String),
+    /// Ended because the user pressed Esc twice.
+    Halted(String),
+    /// The planner picked up something the user said mid-task.
+    Heard(String),
 }
 
 pub struct Agent {
@@ -43,12 +49,16 @@ pub struct Agent {
     pub cancel: Arc<AtomicBool>,
     /// Earlier tasks in this conversation.
     pub memory: Arc<Mutex<Memory>>,
+    /// What the user says while this runs.
+    pub inbox: Arc<Inbox>,
 }
 
 /// Why a task ended without the model's own final reply.
 enum Halt {
-    /// Declined or stopped from inside a tool; shown as a normal result.
-    Tool(String),
+    /// The user declined an action; shown as a normal result.
+    Declined(String),
+    /// Esc twice.
+    Esc,
     /// Stop button, out of steps, or an internal error.
     Stopped(anyhow::Error),
     Api(anyhow::Error),
@@ -91,7 +101,44 @@ fn compact(messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// Whether a tool result says the user declined. Only winpilot's own words count, not text read
+/// from a window.
+fn declined(tool: &str, result: &str) -> bool {
+    result.starts_with("The user declined") || (tool == "run_steps" && result.lines().last().is_some_and(|l| l.contains(" declined")))
+}
+
+const POLL: Duration = Duration::from_millis(50);
+const ESC_MSG: &str = "Stopped: you pressed Esc twice.";
+
+/// Adds something the user said mid-task. Some chat APIs want user and assistant turns to alternate,
+/// so it joins a user message that's already last.
+fn add_mid_task(messages: &mut Vec<Value>, text: &str) {
+    let text = format!("[While you were working] {text}");
+    if let Some(last) = messages.last_mut().filter(|m| m["role"] == "user") {
+        if let Some(s) = last["content"].as_str() {
+            last["content"] = json!(format!("{s}\n\n{text}"));
+            return;
+        }
+        if let Some(parts) = last["content"].as_array_mut() {
+            parts.push(json!({ "type": "text", "text": text }));
+            return;
+        }
+    }
+    messages.push(json!({ "role": "user", "content": text }));
+}
+
 impl Agent {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// Returns once the user stops the task or says something new.
+    async fn user_acts(&self) {
+        while !self.cancelled() && !self.engine.user_stopped() && self.inbox.is_empty() {
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
     async fn chat(&self, client: &reqwest::Client, messages: &[Value], tool_defs: &Value) -> Result<Value> {
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let body = json!({ "model": self.model, "messages": compact(messages), "tools": tool_defs, "tool_choice": "auto" });
@@ -134,7 +181,8 @@ impl Agent {
         let this_task = messages.split_off(start);
         let (outcome, event) = match &result {
             Ok(answer) => (Outcome::Finished(answer), Event::Done(answer.clone())),
-            Err(Halt::Tool(why)) => (Outcome::Stopped(why), Event::Done(why.clone())),
+            Err(Halt::Declined(why)) => (Outcome::Stopped(why), Event::Done(why.clone())),
+            Err(Halt::Esc) => (Outcome::Stopped("the user pressed Esc twice"), Event::Halted(ESC_MSG.into())),
             Err(Halt::Stopped(e)) => (Outcome::Stopped("the task was stopped or ran out of steps"), Event::Failed(format!("{e:#}"))),
             Err(Halt::Api(e)) => {
                 let hint = if start > 1 { " (if this keeps happening, press New to start fresh)" } else { "" };
@@ -154,11 +202,36 @@ impl Agent {
             .map(|d| json!({ "type": "function", "function": { "name": d.name, "description": d.description, "parameters": d.parameters } }))
             .collect();
 
-        for _ in 0..self.max_steps.max(1) {
-            if self.cancel.load(Ordering::Relaxed) {
+        // Esc twice just before this task was about the last one.
+        while self.engine.user_stopped() && !self.cancelled() {
+            tokio::time::sleep(POLL).await;
+        }
+
+        let budget = self.max_steps.max(1);
+        let mut left = budget;
+        loop {
+            if self.cancelled() {
                 return Err(Halt::Stopped(anyhow!("stopped")));
             }
-            let msg = self.chat(&client, messages, &tool_defs).await.map_err(Halt::Api)?;
+            if self.engine.user_stopped() {
+                return Err(Halt::Esc);
+            }
+            if let Some(text) = self.inbox.take() {
+                add_mid_task(messages, &text);
+                report(Event::Heard(text));
+                left = budget;
+            }
+            if left == 0 {
+                break;
+            }
+            left -= 1;
+            // A reply to outdated instructions is dropped unread.
+            let reply = tokio::select! {
+                biased;
+                _ = self.user_acts() => continue,
+                r = self.chat(&client, messages, &tool_defs) => r,
+            };
+            let msg = reply.map_err(Halt::Api)?;
             let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
             if calls.is_empty() {
                 let answer = msg["content"].as_str().unwrap_or("").trim().to_string();
@@ -167,10 +240,18 @@ impl Agent {
             messages.push(msg);
             let mut images = Vec::new();
             for call in calls {
-                if self.cancel.load(Ordering::Relaxed) {
+                // The user is talking: hold the next action until we know what they said.
+                while self.engine.control().is_paused() && !self.cancelled() && !self.engine.user_stopped() {
+                    tokio::time::sleep(POLL).await;
+                }
+                if self.cancelled() {
                     return Err(Halt::Stopped(anyhow!("stopped")));
                 }
                 let id = call["id"].as_str().unwrap_or("").to_string();
+                if !self.inbox.is_empty() {
+                    messages.push(json!({ "role": "tool", "tool_call_id": id, "content": "Not run: the user said something new first." }));
+                    continue;
+                }
                 let name = call["function"]["name"].as_str().unwrap_or("").to_string();
                 let args: Value = match call["function"]["arguments"].as_str() {
                     Some(s) if !s.trim().is_empty() => serde_json::from_str(s).unwrap_or(json!({})),
@@ -183,13 +264,19 @@ impl Agent {
                 if out.is_error {
                     report(Event::Step(format!("  ↳ {}", out.text.lines().next().unwrap_or(""))));
                 }
-                let stopped = out.is_error && (out.text.contains("pressed Esc twice") || out.text.contains("declined"));
+                let halt = if out.is_error && self.engine.user_stopped() {
+                    Some(Halt::Esc)
+                } else if declined(&name, &out.text) {
+                    Some(Halt::Declined(out.text.lines().find(|l| l.contains("declined")).unwrap_or("Declined.").to_string()))
+                } else {
+                    None
+                };
                 messages.push(json!({ "role": "tool", "tool_call_id": id, "content": out.text }));
                 if let Some(jpeg) = out.jpeg {
                     images.push(base64::engine::general_purpose::STANDARD.encode(jpeg));
                 }
-                if stopped {
-                    return Err(Halt::Tool(out.text.lines().next().unwrap_or("Stopped.").to_string()));
+                if let Some(h) = halt {
+                    return Err(h);
                 }
             }
             // Images go in a user message: not every API accepts images inside tool results.
@@ -207,6 +294,28 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_our_own_words_count_as_declined() {
+        assert!(declined("press", "The user declined pressing Button \"Send\". Don't retry unless they ask."));
+        assert!(declined("run_steps", "1. press: The user declined pressing x\nStep 1 of 1 (the last) was declined."));
+        assert!(!declined("read_window", "window: mail\ne1 Text \"The user declined\""));
+        assert!(!declined("run_steps", "1. read_window: The user declined\nAll 1 steps done."));
+    }
+
+    #[test]
+    fn mid_task_words_join_a_trailing_user_message() {
+        let mut m = vec![json!({"role":"user","content":"task"})];
+        add_mid_task(&mut m, "blue");
+        assert_eq!(m, vec![json!({"role":"user","content":"task\n\n[While you were working] blue"})]);
+        m.push(json!({"role":"user","content":[{"type":"image_url"}]}));
+        add_mid_task(&mut m, "red");
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[1]["content"][1]["text"], "[While you were working] red");
+        m.push(json!({"role":"tool","tool_call_id":"1","content":"ok"}));
+        add_mid_task(&mut m, "green");
+        assert_eq!(m.len(), 4);
+    }
 
     #[test]
     fn compact_trims_old_tool_output_and_images() {

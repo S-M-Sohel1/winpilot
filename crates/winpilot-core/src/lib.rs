@@ -6,6 +6,7 @@
 mod apps;
 mod capture;
 pub mod config;
+mod control;
 mod engine;
 mod input;
 mod keys;
@@ -17,4 +18,5 @@ mod uia;
 mod win;
 
 pub use config::Config;
+pub use control::{Control, PauseGuard};
 pub use engine::{Engine, Screenshot, Target, WaitFor};

@@ -39,6 +39,8 @@ control has no other way to be pressed.
 - **Esc twice** (quickly, on your real keyboard) stops typing in progress and blocks actions for 5 seconds.
 - **Confirm popup:** pressing a control named Delete, Pay, Send or Submit (or a word starting
   with them), or typing into a password field, shows a Yes/No popup first. Default is No.
+- **Held keys:** typing and clicks wait while you hold Ctrl, Alt, Shift or Win, so they can't turn into
+  shortcuts. After 20 seconds the action fails instead.
 - **Markers:** before pressing, typing into or clicking a control, winpilot outlines it in orange
   on screen for 350 ms (a ring for clicks at a point), so you can see what it's about to use.
   The marker can't be clicked and is gone before the action runs. `marker_ms = 0` turns it off.
@@ -53,7 +55,11 @@ Settings live in `%APPDATA%\winpilot\config.toml`; see [config.example.toml](con
 `winpilot-gui` is a tray app with a small floating bar. Type a task and press Enter, or hold the
 talk key (Right Ctrl by default), say the task and let go. An AI model plans the task and drives
 the same actions as the MCP server, with the same safety rules. The log under the bar shows each
-step; **Stop** ends a task after the current step, and Esc twice stops it at once.
+step. **Stop**, saying "stop", or Esc twice ends a task.
+
+You can talk while it works: hold the talk key, or type in the bar, to change or add to the running
+task. Actions pause while you hold the key. Prefer speaking if the task is typing into another
+window, since winpilot brings that window to the front.
 
 Tasks can build on each other: after "open Notepad and write a shopping list", just say "add milk".
 The app remembers up to 8 recent tasks, in memory only, and sends them to the model along with the

@@ -63,7 +63,8 @@ Based on a review of similar projects (CursorTouch Windows-MCP, Terminator, Stor
 2. [x] wait_for (moved up for long-running agent tasks): changes (diff against the last read, fresh ids), appears, disappears, enabled, text, window, window_closed; polls 4×/s, default 10 s, max 300 s; timeout is an error. Also a run_steps step. Desktop test + MCP check.
 3. [~] Faster tree reads: done for whole-tree reads via one UI Automation cache request (fallback to the old walk). Calculator 431→104 ms, Settings 515→195 ms, test window 1.35→0.25 s, identical output. Still to measure: Explorer and other big windows.
 4. [x] Follow-up memory: the app keeps the conversation between tasks, so "now make it blue" or "yes" works. In RAM only; forgotten on New, after 30 idle minutes, or when the model changes. Unit tests + app end-to-end check with a fake model.
-5. [ ] Talk while it works: new speech or text redirects the running task instead of being refused.
+5. [x] Talk while it works: new speech or text redirects the running task at once (a pending model reply is dropped; waits, typing and run_steps end early). Actions pause while the talk key is held. "Stop"/"থামো" stops without asking the model. Desktop test + app end-to-end checks (typed and voice) with a fake model.
+   - Also: real keys and clicks now wait while Ctrl, Alt, Shift or Win is held, so they can't turn into shortcuts (app and MCP); Esc twice also stops the app while the model is thinking.
 6. [ ] Background typing: set text without bringing the window to the front where the app allows it.
 7. [ ] Small status bubble: replaces the large bar while a task runs.
 8. [ ] Clipboard, drag, and saving a screenshot to a file: for moving calendar events and attaching pictures.
