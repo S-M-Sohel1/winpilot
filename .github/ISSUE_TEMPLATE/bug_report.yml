@@ -1,0 +1,44 @@
+name: Bug report
+description: Something doesn't work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Call read_window on ...
+        3. ...
+  - type: input
+    id: app
+    attributes:
+      label: App being controlled
+      placeholder: e.g. Microsoft Edge, Notepad, File Explorer
+  - type: dropdown
+    id: part
+    attributes:
+      label: Part of winpilot
+      options:
+        - MCP server (winpilot-mcp)
+        - Desktop app (winpilot-gui)
+        - Voice
+        - Not sure
+  - type: input
+    id: version
+    attributes:
+      label: Windows version and winpilot commit
+      placeholder: e.g. Windows 11 23H2, commit bde8e56
+  - type: textarea
+    id: output
+    attributes:
+      label: Tool output or log
+      description: Remove anything private (names, paths, keys, page contents) before pasting.
+      render: text
