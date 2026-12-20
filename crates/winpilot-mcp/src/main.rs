@@ -23,6 +23,9 @@ struct ReadWindowArgs {
     window: String,
     /// Most controls to list (default 400).
     max_items: Option<usize>,
+    /// Also list controls scrolled out of view (marked [off screen]), such as fields further down a web page.
+    #[serde(default)]
+    offscreen: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -96,10 +99,15 @@ struct ScrollArgs {
     /// Window: a handle like 0x1A2B, a process name, or title text.
     window: String,
     /// up, down, left or right.
-    direction: String,
+    direction: Option<String>,
     /// Steps to scroll (default 3, max 50).
     amount: Option<u32>,
-    /// Control to scroll (id from read_window). Omit to scroll the window's main scrollable area.
+    /// Jump instead of stepping: "top", "bottom", a percentage like "50", or "view" to bring the
+    /// control given by id or name into view (works for controls read_window didn't list because
+    /// they're off screen).
+    to: Option<String>,
+    /// Control to scroll, or to bring into view with to="view" (id from read_window). Omit to
+    /// scroll the window's main scrollable area.
     id: Option<String>,
     /// Control name to scroll, when you have no id.
     name: Option<String>,
@@ -158,12 +166,13 @@ impl WinPilot {
     #[tool(
         description = "Read a window's controls as text: an indented outline of buttons, menus, fields, \
                        lists and their values, each with an id like e12 to use with press and type_text. \
-                       Ids are valid until the next read_window of that window. Read again after the UI changes.",
+                       Ids are valid until the next read_window of that window. Read again after the UI changes. \
+                       Off-screen controls are left out unless offscreen=true; the result says how many.",
         annotations(read_only_hint = true)
     )]
     async fn read_window(&self, Parameters(a): Parameters<ReadWindowArgs>) -> CallToolResult {
         let e = self.engine.clone();
-        call(move || e.read_window(a.window, a.max_items)).await
+        call(move || e.read_window(a.window, a.max_items, a.offscreen)).await
     }
 
     #[tool(
@@ -218,13 +227,15 @@ impl WinPilot {
     }
 
     #[tool(
-        description = "Scroll a list, page or document up/down/left/right. Uses UI Automation scrolling when \
-                       available, otherwise the mouse wheel. Read the window again afterwards."
+        description = "Scroll a list, page or document up/down/left/right by steps, or jump with to: top, bottom, \
+                       a percentage, or view (brings a control into view by id or name). Uses UI Automation \
+                       scrolling when available, otherwise the mouse wheel, and says when nothing moved. \
+                       Read the window again afterwards."
     )]
     async fn scroll(&self, Parameters(a): Parameters<ScrollArgs>) -> CallToolResult {
         let e = self.engine.clone();
         let t = Target { id: a.id, name: a.name, control_type: None };
-        call(move || e.scroll(a.window, t, a.direction, a.amount.unwrap_or(3))).await
+        call(move || e.scroll(a.window, t, a.direction, a.amount.unwrap_or(3), a.to)).await
     }
 
     #[tool(

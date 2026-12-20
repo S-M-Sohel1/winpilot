@@ -124,6 +124,11 @@ pub fn is_interactive(id: i32) -> bool {
     )
 }
 
+/// Controls that text is typed into.
+pub fn takes_text(id: i32) -> bool {
+    id == UIA_EditControlTypeId.0 || id == UIA_DocumentControlTypeId.0 || id == UIA_ComboBoxControlTypeId.0
+}
+
 fn has_text_value(id: i32) -> bool {
     matches!(type_name(id), "Edit" | "Document" | "ComboBox" | "Spinner")
 }

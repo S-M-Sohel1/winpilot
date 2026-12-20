@@ -74,6 +74,7 @@ Based on a review of similar projects (CursorTouch Windows-MCP, Terminator, Stor
 8. [ ] Clipboard, drag, and saving a screenshot to a file: for moving calendar events and attaching pictures.
 9. [ ] OCR fallback: Windows' built-in OCR to read and click text in apps with poor UI Automation.
 10. [ ] Electron/Chromium apps: full control trees for VS Code, Slack, Teams, Discord, WhatsApp desktop; better web pages in Chrome/Edge.
+   - Done early, from issues reported while driving Edge: a page that isn't exposed yet is woken and read again; read_window says how many controls are off screen and how far a page is scrolled, and offscreen=true lists them; scroll can jump (top, bottom, a percentage) or bring a control into view by name; a click on an off-screen control scrolls to it first; a mouse-wheel scroll checks the screen and says when nothing moved; type_text by name prefers a field over its label.
 11. [ ] Safety attack tests: a scripted hostile agent tries to answer winpilot's popup, inject Esc, reach blocked apps; all must fail.
 12. [ ] Speech hints: open window, app and button names sent as the transcription `prompt`; optional language setting (Auto/Bangla/English). The heard text is shown in the risky-action popup.
 13. [ ] Hands-free listening: optional, off by default (open microphone: privacy and API cost).

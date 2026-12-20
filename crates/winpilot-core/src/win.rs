@@ -11,7 +11,7 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
+    BringWindowToTop, EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
     GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
     ShowWindow, WS_EX_TOOLWINDOW, WindowFromPoint,
@@ -198,6 +198,34 @@ pub fn on_top_at_center(w: &WindowInfo, r: RECT) -> bool {
     }
     let pt = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
     unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) }.0 as isize == w.hwnd
+}
+
+/// The page area of a Chromium-based window (Chrome, Edge, Electron apps): the largest visible
+/// render widget child, with its screen rectangle.
+pub fn web_content(top: HWND) -> Option<(HWND, RECT)> {
+    struct Search {
+        best: Option<(HWND, RECT)>,
+    }
+    unsafe extern "system" fn child(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let s = unsafe { &mut *(lparam.0 as *mut Search) };
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+        if String::from_utf16_lossy(&buf[..n]) == "Chrome_RenderWidgetHostHWND" && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() && r.right > r.left && r.bottom > r.top {
+                let area = |r: &RECT| (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+                if s.best.as_ref().is_none_or(|(_, b)| area(&r) > area(b)) {
+                    s.best = Some((hwnd, r));
+                }
+            }
+        }
+        BOOL(1)
+    }
+    let mut s = Search { best: None };
+    unsafe {
+        let _ = EnumChildWindows(Some(top), Some(child), LPARAM(&mut s as *mut Search as isize));
+    }
+    s.best
 }
 
 /// Restores and activates a window. Returns whether it ended up in front.

@@ -126,7 +126,7 @@ fn every_action_on_a_test_window() {
     // list + read
     let list = e.list_windows(Some(tw.title.clone())).unwrap();
     assert!(list.contains(&tw.title), "{list}");
-    let outline = e.read_window(win.clone(), None).unwrap();
+    let outline = e.read_window(win.clone(), None, false).unwrap();
     for want in ["Button \"Press me\"", "Text \"clicked 0\"", "Document", "List"] {
         assert!(outline.contains(want), "missing {want} in:\n{outline}");
     }
@@ -135,7 +135,7 @@ fn every_action_on_a_test_window() {
     // type, then select-all + backspace + type again
     e.type_text(win.clone(), by_id(&edit), "Hello, World! 123".into(), false, false).unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    let o = e.read_window(win.clone(), None).unwrap();
+    let o = e.read_window(win.clone(), None, false).unwrap();
     assert!(o.contains("value=\"Hello, World! 123\""), "{o}");
     let edit = id_of(&o, "Document");
     e.type_text(win.clone(), by_id(&edit), String::new(), false, false).unwrap(); // focuses the edit
@@ -143,23 +143,23 @@ fn every_action_on_a_test_window() {
     e.press_keys(win.clone(), "ctrl+end shift+ctrl+home backspace".into(), 1).unwrap();
     e.type_text(win.clone(), Target::default(), "abc\ndef".into(), false, false).unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    let o = e.read_window(win.clone(), None).unwrap();
+    let o = e.read_window(win.clone(), None, false).unwrap();
     assert!(o.contains("value=\"abc\\ndef\""), "{o}");
 
     // replace without the keyboard
     let edit = id_of(&o, "Document");
     e.type_text(win.clone(), by_id(&edit), "replaced".into(), true, false).unwrap();
-    assert!(e.read_window(win.clone(), None).unwrap().contains("value=\"replaced\""));
+    assert!(e.read_window(win.clone(), None, false).unwrap().contains("value=\"replaced\""));
 
     // press by name (no mouse), click by id (mouse), click by screenshot pixels (mouse)
     e.press(win.clone(), by_name("Press me")).unwrap();
     std::thread::sleep(Duration::from_millis(150));
-    let o = e.read_window(win.clone(), None).unwrap();
+    let o = e.read_window(win.clone(), None, false).unwrap();
     assert!(o.contains("\"clicked 1\""), "{o}");
     let button = id_of(&o, "Button \"Press me\"");
     let r = e.click(win.clone(), by_id(&button), None, None, false).unwrap();
     std::thread::sleep(Duration::from_millis(300));
-    let o = e.read_window(win.clone(), None).unwrap();
+    let o = e.read_window(win.clone(), None, false).unwrap();
     let mut br = RECT::default();
     unsafe { GetWindowRect(HWND(tw.button as *mut c_void), &mut br).unwrap() };
     assert!(o.contains("\"clicked 2\""), "click said: {r}\nbutton rect {br:?}\n{o}");
@@ -175,12 +175,12 @@ fn every_action_on_a_test_window() {
     let y = ((br.top + br.bottom) / 2 - frame.top) as f64;
     e.click(win.clone(), Target::default(), Some((x, y)), None, false).unwrap();
     std::thread::sleep(Duration::from_millis(150));
-    let o = e.read_window(win.clone(), None).unwrap();
+    let o = e.read_window(win.clone(), None, false).unwrap();
     assert!(o.contains("\"clicked 3\""), "{o}");
 
     // scroll the 200-item list
     let list_id = id_of(&o, "List");
-    let r = e.scroll(win.clone(), by_id(&list_id), "down".into(), 20).unwrap();
+    let r = e.scroll(win.clone(), by_id(&list_id), Some("down".into()), 20, None).unwrap();
     assert!(r.contains("scrolled") || r.contains("wheel"), "{r}");
     if let Some(p) = r.split("now at ").nth(1) {
         let pct: f64 = p.trim_end_matches(|c: char| !c.is_ascii_digit()).split('%').next().unwrap().parse().unwrap();
@@ -201,7 +201,7 @@ fn blocked_apps_are_refused() {
     let exe = me.file_name().unwrap().to_string_lossy().to_string();
     let e = Engine::start(Config { blocked_apps: vec![exe], log_actions: false, allow_own_windows: true, ..Config::default() }).unwrap();
     let win = format!("0x{:X}", tw.hwnd);
-    let err = e.read_window(win.clone(), None).unwrap_err().to_string();
+    let err = e.read_window(win.clone(), None, false).unwrap_err().to_string();
     assert!(err.contains("block list"), "{err}");
     assert!(!e.list_windows(None).unwrap().contains(&tw.title));
     unsafe {
@@ -213,7 +213,7 @@ fn blocked_apps_are_refused() {
 #[ignore = "drives the real desktop; run with --ignored"]
 fn bad_input_gives_clear_errors() {
     let e = Engine::start(Config { log_actions: false, allow_own_windows: true, ..Config::default() }).unwrap();
-    let err = e.read_window("no-such-window-xyz".into(), None).unwrap_err().to_string();
+    let err = e.read_window("no-such-window-xyz".into(), None, false).unwrap_err().to_string();
     assert!(err.contains("list_windows"), "{err}");
     let tw = spawn_window();
     let win = format!("0x{:X}", tw.hwnd);
@@ -221,7 +221,7 @@ fn bad_input_gives_clear_errors() {
     assert!(err.contains("unknown modifier"), "{err}");
     let err = e.press(win.clone(), by_id("e999")).unwrap_err().to_string();
     assert!(err.contains("read_window"), "{err}");
-    let err = e.scroll(win.clone(), Target::default(), "sideways".into(), 1).unwrap_err().to_string();
+    let err = e.scroll(win.clone(), Target::default(), Some("sideways".into()), 1, None).unwrap_err().to_string();
     assert!(err.contains("direction"), "{err}");
     e.close_window(win).unwrap();
 }
@@ -233,7 +233,7 @@ fn run_steps_runs_in_order_and_stops_at_the_first_failure() {
     let win = format!("0x{:X}", tw.hwnd);
     let e = Engine::start(Config { log_actions: false, confirm_words: vec![], allow_own_windows: true, ..Config::default() })
         .unwrap();
-    let outline = e.read_window(win.clone(), None).unwrap();
+    let outline = e.read_window(win.clone(), None, false).unwrap();
     let edit = id_of(&outline, "Document");
     let before = CLICKS.load(Ordering::SeqCst);
 
@@ -295,7 +295,7 @@ fn wait_for_sees_changes_text_controls_and_windows() {
     let t0 = std::time::Instant::now();
 
     // changes: compared with the last read; returns only what's new, with an id that works.
-    e.read_window(win.clone(), None).unwrap();
+    e.read_window(win.clone(), None, false).unwrap();
     let bg = set_label_later("hello from the app", 600);
     let out = e.wait_for(win.clone(), WaitFor::Changes { scope: Target::default(), from_now: false }, Some(5000)).unwrap();
     bg.join().unwrap();
@@ -307,7 +307,7 @@ fn wait_for_sees_changes_text_controls_and_windows() {
     assert!(new_line.contains("hello from the app"), "{out}");
     assert!(!out.contains("Press me"), "unchanged controls must not be listed:\n{out}");
     let id = new_line[2..].split_whitespace().next().unwrap();
-    let read = e.read_window(win.clone(), None).unwrap();
+    let read = e.read_window(win.clone(), None, false).unwrap();
     assert!(read.contains(&format!("{id} Text \"hello from the app\"")), "{id} not valid:\n{read}");
 
     // changes from_now: nothing changes, so it times out as an error.
@@ -360,7 +360,7 @@ fn held_ctrl_pauses_typing_and_interrupts_end_actions() {
     let tw = spawn_window();
     let win = format!("0x{:X}", tw.hwnd);
     let e = Engine::start(Config { log_actions: false, confirm_words: vec![], allow_own_windows: true, ..Config::default() }).unwrap();
-    let edit = id_of(&e.read_window(win.clone(), None).unwrap(), "Document");
+    let edit = id_of(&e.read_window(win.clone(), None, false).unwrap(), "Document");
     let text = "the quick brown fox jumps over the lazy dog, then naps";
 
     // Ctrl goes down partway through: typing waits for it, and every letter still arrives.
@@ -375,7 +375,7 @@ fn held_ctrl_pauses_typing_and_interrupts_end_actions() {
     typing.join().unwrap().unwrap();
     assert!(!finished_while_held, "typing must wait for Ctrl ({:?})", t0.elapsed());
     std::thread::sleep(Duration::from_millis(200));
-    let o = e.read_window(win.clone(), None).unwrap();
+    let o = e.read_window(win.clone(), None, false).unwrap();
     assert!(o.contains(&format!("value=\"{text}\"")), "{o}");
 
     // An interrupt ends a long wait and the steps after it, until resume.
@@ -422,7 +422,7 @@ fn background_typing_leaves_the_front_window_alone() {
     let b_win = format!("0x{:X}", b.hwnd);
     let e = Engine::start(Config { log_actions: false, confirm_words: vec![], allow_own_windows: true, ..Config::default() }).unwrap();
     e.focus_window(b_win.clone()).unwrap();
-    let edit = id_of(&e.read_window(win.clone(), None).unwrap(), "Document");
+    let edit = id_of(&e.read_window(win.clone(), None, false).unwrap(), "Document");
 
     // Two calls, the second without naming the control: both land, in order, at the cursor.
     let out = e.type_text(win.clone(), by_id(&edit), "one\nবাংলা 😀".into(), false, false).unwrap();
@@ -430,14 +430,14 @@ fn background_typing_leaves_the_front_window_alone() {
     let out = e.type_text(win.clone(), Target::default(), " two".into(), false, false).unwrap();
     assert!(out.contains("in the background"), "{out}");
     assert_eq!(front(), b.hwnd, "the front window must stay in front");
-    let o = e.read_window(win.clone(), None).unwrap();
+    let o = e.read_window(win.clone(), None, false).unwrap();
     assert!(o.contains("value=\"one\\nবাংলা 😀 two\""), "{o}");
 
     // Keys after it go to that same control, though it never had focus.
     e.press_keys(win.clone(), "backspace".into(), 4).unwrap();
     assert_eq!(front(), a.hwnd);
     std::thread::sleep(Duration::from_millis(150));
-    let o = e.read_window(win.clone(), None).unwrap();
+    let o = e.read_window(win.clone(), None, false).unwrap();
     assert!(o.contains("value=\"one\\nবাংলা 😀\""), "{o}");
 
     // real_keys always uses the front window.

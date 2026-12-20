@@ -3,3 +3,6 @@
 
 # Rust build output
 /target
+
+# Local issue notes (may name private sites)
+/issues/

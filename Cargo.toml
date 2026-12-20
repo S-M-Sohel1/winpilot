@@ -21,3 +21,10 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+
+# Smaller debug builds: line numbers only for our code, no debug info for dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

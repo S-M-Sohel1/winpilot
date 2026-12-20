@@ -16,7 +16,8 @@ use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationScrollPattern, IUIAutomationTreeWalker,
     IUIAutomationWindowPattern, ScrollAmount, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
-    ScrollAmount_SmallIncrement, UIA_ScrollPatternId, UIA_WindowPatternId,
+    IUIAutomationScrollItemPattern, ScrollAmount_SmallIncrement, UIA_DocumentControlTypeId, UIA_ScrollItemPatternId,
+    UIA_ScrollPatternId, UIA_ScrollPatternNoScroll, UIA_WindowPatternId,
 };
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -136,8 +137,9 @@ impl Engine {
     }
 
     /// The window's controls as an indented outline with ids like `e12`.
-    pub fn read_window(&self, window: String, max_items: Option<usize>) -> Result<String> {
-        self.run(move |c| c.read_window(&window, max_items))
+    /// `offscreen` also lists controls scrolled out of view, marked [off screen].
+    pub fn read_window(&self, window: String, max_items: Option<usize>, offscreen: bool) -> Result<String> {
+        self.run(move |c| c.read_window(&window, max_items, offscreen))
     }
 
     /// Waits until a condition holds in a window: see [`WaitFor`].
@@ -172,8 +174,10 @@ impl Engine {
     }
 
     /// Scrolls a control (or the window's main scrollable area) up/down/left/right by `amount` steps.
-    pub fn scroll(&self, window: String, target: Target, direction: String, amount: u32) -> Result<String> {
-        self.run(move |c| c.scroll(&window, &target, &direction, amount))
+    /// Scrolls by `amount` steps in `direction`, or `to` "top", "bottom", a percentage, or "view"
+    /// (brings the target control into view).
+    pub fn scroll(&self, window: String, target: Target, direction: Option<String>, amount: u32, to: Option<String>) -> Result<String> {
+        self.run(move |c| c.scroll(&window, &target, direction.as_deref(), amount, to.as_deref()))
     }
 
     /// Opens an app by Start-menu name (Calculator, Paint) or program (notepad.exe).
@@ -224,6 +228,40 @@ pub struct Ctx {
 }
 
 const MAX_WALK: usize = 5000;
+/// How long read_window waits for a Chromium page to expose its controls.
+const WEB_WAKE_MS: u64 = 1500;
+
+/// Scrolls an off-screen control into view where the app supports it. Returns whether it's on screen.
+fn bring_into_view(e: &IUIAutomationElement) -> bool {
+    let off = |e: &IUIAutomationElement| uia::node(e).map(|n| n.offscreen).unwrap_or(true);
+    if !off(e) {
+        return true;
+    }
+    let Ok(p) = (unsafe { e.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId) }) else {
+        return false;
+    };
+    if unsafe { p.ScrollIntoView() }.is_err() {
+        return false;
+    }
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if !off(e) {
+            // Let smooth scrolling settle so the position is final.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            return true;
+        }
+    }
+    false
+}
+
+/// A scrollable element's vertical position in percent, or None if it can't scroll vertically.
+fn vertical_scroll(e: &IUIAutomationElement) -> Option<f64> {
+    let p: IUIAutomationScrollPattern = unsafe { e.GetCurrentPatternAs(UIA_ScrollPatternId) }.ok()?;
+    if !unsafe { p.CurrentVerticallyScrollable() }.ok()?.as_bool() {
+        return None;
+    }
+    unsafe { p.CurrentVerticalScrollPercent() }.ok().filter(|v| *v >= 0.0)
+}
 
 impl Ctx {
     /// Walks the control view under `root`: one cache request when the app supports it,
@@ -244,6 +282,10 @@ impl Ctx {
 struct Snapshot {
     items: Vec<(usize, String, IUIAutomationElement)>,
     truncated: bool,
+    /// Off-screen controls left out (subtrees count once, so it's a lower bound).
+    offscreen: usize,
+    /// Listed documents: item index and element, for the scroll position hint.
+    docs: Vec<(usize, IUIAutomationElement)>,
 }
 
 /// Lines in `new` but not `old`, and in `old` but not `new`, counting repeats.
@@ -371,14 +413,18 @@ impl Ctx {
     }
 
     /// Walks `root` and returns its listed controls: indent, text (without id) and element.
-    fn snapshot(&self, root: &IUIAutomationElement, max: usize) -> Snapshot {
+    fn snapshot(&self, root: &IUIAutomationElement, max: usize, include_offscreen: bool) -> Snapshot {
         let mut snap = Snapshot::default();
         // Indent by listed ancestors only; unnamed layout panes stay invisible.
         let mut indent_at_depth: Vec<usize> = vec![0];
         self.walk(root, |e, n, depth| {
             indent_at_depth.truncate(depth + 1);
             let indent = *indent_at_depth.last().unwrap_or(&0);
-            if depth > 0 && n.offscreen {
+            let hidden = depth > 0 && n.offscreen;
+            if hidden && !include_offscreen {
+                if !n.name.trim().is_empty() || uia::is_interactive(n.ctype) {
+                    snap.offscreen += 1;
+                }
                 return false;
             }
             let val = uia::value(e, n, 200);
@@ -404,6 +450,12 @@ impl Ctx {
                 if !n.enabled {
                     text.push_str(" [disabled]");
                 }
+                if hidden {
+                    text.push_str(" [off screen]");
+                }
+                if n.ctype == UIA_DocumentControlTypeId.0 && !hidden {
+                    snap.docs.push((snap.items.len(), e.clone()));
+                }
                 snap.items.push((indent, text, e.clone()));
             }
             indent_at_depth.push(if listed { indent + 1 } else { indent });
@@ -413,19 +465,35 @@ impl Ctx {
     }
 
     /// Reads the whole window, makes it the id cache and the wait_for baseline.
-    fn read_into_cache(&mut self, w: &WindowInfo, max: usize) -> Result<Snapshot> {
+    fn read_into_cache(&mut self, w: &WindowInfo, max: usize, offscreen: bool) -> Result<Snapshot> {
         let root = self.root(w)?;
-        let snap = self.snapshot(&root, max);
+        let snap = self.snapshot(&root, max, offscreen);
         self.cache_hwnd = w.hwnd;
         self.cache = snap.items.iter().map(|(_, _, e)| e.clone()).collect();
-        self.last_lines = snap.items.iter().map(|(_, t, _)| t.clone()).collect();
+        // wait_for compares on-screen controls only, so a read that lists off-screen ones is no baseline.
+        self.last_lines = if offscreen { Vec::new() } else { snap.items.iter().map(|(_, t, _)| t.clone()).collect() };
         Ok(snap)
     }
 
-    fn read_window(&mut self, spec: &str, max_items: Option<usize>) -> Result<String> {
+    fn read_window(&mut self, spec: &str, max_items: Option<usize>, offscreen: bool) -> Result<String> {
         let w = self.window(spec)?;
         let max = max_items.unwrap_or(self.config.max_read_items).clamp(1, 5000);
-        let snap = self.read_into_cache(&w, max)?;
+        let mut snap = self.read_into_cache(&w, max, offscreen)?;
+        // Chromium (Chrome, Edge, Electron) builds a page's tree only once something asks for it,
+        // so the first read can show just the browser's toolbar. Ask the page itself, then re-read.
+        let web = if w.minimized { None } else { win::web_content(w.handle()) };
+        let mut page_missing = false;
+        if snap.docs.is_empty()
+            && let Some((page, _)) = web
+        {
+            let _ = unsafe { self.auto.ElementFromHandle(page) };
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(WEB_WAKE_MS);
+            while snap.docs.is_empty() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                snap = self.read_into_cache(&w, max, offscreen)?;
+            }
+            page_missing = snap.docs.is_empty();
+        }
         self.log("read_window", json!({ "window": w.summary(), "items": self.cache.len() }));
         let mut out = format!("window {}\n", w.summary());
         if snap.items.is_empty() {
@@ -437,37 +505,73 @@ impl Ctx {
         if snap.truncated {
             let _ = writeln!(out, "… stopped at {max} items; pass a larger max_items to see more");
         }
+        if page_missing {
+            out.push_str("… the web page in this window isn't readable yet (only the browser's own controls are listed); \
+                          read again in a moment, or click inside the page first\n");
+        }
+        for (i, e) in &snap.docs {
+            if let Some(pct) = vertical_scroll(e) {
+                let more = match pct {
+                    p if p < 0.5 => "more below".to_string(),
+                    p if p > 99.5 => "more above".to_string(),
+                    p => format!("at {p:.0}%, more above and below"),
+                };
+                let _ = writeln!(out, "… e{} scrolls: {more}", i + 1);
+            }
+        }
+        if snap.offscreen > 0 {
+            let _ = writeln!(
+                out,
+                "… at least {} more controls are off screen and not listed; scroll to them (scroll with to=\"bottom\" \
+                 or to=\"view\" and a name), or read again with offscreen=true to list them too",
+                snap.offscreen
+            );
+        }
         Ok(out)
     }
 
     /// First control under `root` whose name matches (exact, then partial), optionally of a type.
-    fn find_by_name(&self, root: &IUIAutomationElement, name: &str, control_type: Option<&str>) -> Option<IUIAutomationElement> {
+    /// On-screen controls first; then off-screen ones, such as fields further down a web page.
+    /// `typing` prefers controls that take text, so a field wins over its label of the same name.
+    fn find_by_name(&self, root: &IUIAutomationElement, name: &str, control_type: Option<&str>, typing: bool) -> Option<IUIAutomationElement> {
+        self.find_named(root, name, control_type, typing, false).or_else(|| self.find_named(root, name, control_type, typing, true))
+    }
+
+    fn find_named(&self, root: &IUIAutomationElement, name: &str, control_type: Option<&str>, typing: bool, offscreen: bool) -> Option<IUIAutomationElement> {
         let name = name.trim().to_lowercase();
         let want_type = control_type.map(str::to_lowercase);
-        let mut exact: Option<IUIAutomationElement> = None;
-        let mut partial: Option<IUIAutomationElement> = None;
+        // Best first: exact typable, partial typable (only when typing), exact, partial.
+        let mut found: [Option<IUIAutomationElement>; 4] = Default::default();
         self.walk(root, |e, n, depth| {
-            if exact.is_some() {
+            if found[0].is_some() || (!typing && found[2].is_some()) {
                 return false;
             }
-            if depth > 0 && n.offscreen {
+            if depth > 0 && n.offscreen && !offscreen {
                 return false;
             }
             let type_ok = want_type.as_ref().is_none_or(|t| uia::type_name(n.ctype).to_lowercase() == *t);
             let nm = n.name.trim().to_lowercase();
             if depth > 0 && type_ok && !nm.is_empty() {
-                if nm == name {
-                    exact = Some(e.clone());
-                } else if partial.is_none() && nm.contains(&name) {
-                    partial = Some(e.clone());
+                let takes_text = typing && uia::takes_text(n.ctype);
+                let slot = match (nm == name, nm.contains(&name)) {
+                    (true, _) => if takes_text { 0 } else { 2 },
+                    (false, true) => if takes_text { 1 } else { 3 },
+                    _ => return true,
+                };
+                if found[slot].is_none() {
+                    found[slot] = Some(e.clone());
                 }
             }
             true
         });
-        exact.or(partial)
+        found.into_iter().flatten().next()
     }
 
     fn find(&mut self, w: &WindowInfo, t: &Target) -> Result<IUIAutomationElement> {
+        self.find_target(w, t, false)
+    }
+
+    fn find_target(&mut self, w: &WindowInfo, t: &Target, typing: bool) -> Result<IUIAutomationElement> {
         if let Some(id) = &t.id {
             let idx: usize = id
                 .trim()
@@ -486,7 +590,7 @@ impl Ctx {
             return Ok(e);
         }
         let root = self.root(w)?;
-        self.find_by_name(&root, t.name.as_deref().unwrap_or(""), t.control_type.as_deref()).ok_or_else(|| {
+        self.find_by_name(&root, t.name.as_deref().unwrap_or(""), t.control_type.as_deref(), typing).ok_or_else(|| {
             anyhow!("no control named \"{}\" in {}; call read_window to see the controls", t.name.as_deref().unwrap_or(""), w.process)
         })
     }
@@ -546,7 +650,7 @@ impl Ctx {
                 }
                 loop {
                     let found = if t.id.is_some() { self.find(&w, t).ok() } else {
-                        self.root(&w).ok().and_then(|r| self.find_by_name(&r, name, t.control_type.as_deref()))
+                        self.root(&w).ok().and_then(|r| self.find_by_name(&r, name, t.control_type.as_deref(), false))
                     };
                     if let Some(e) = found
                         && let Ok(n) = uia::node(&e)
@@ -577,7 +681,7 @@ impl Ctx {
                         None => self
                             .root(&w)
                             .ok()
-                            .and_then(|r| self.find_by_name(&r, t.name.as_deref().unwrap_or(""), t.control_type.as_deref()))
+                            .and_then(|r| self.find_by_name(&r, t.name.as_deref().unwrap_or(""), t.control_type.as_deref(), false))
                             .is_some(),
                     };
                     if !present {
@@ -598,7 +702,7 @@ impl Ctx {
                 }
                 loop {
                     let root = self.root(&w)?;
-                    let snap = self.snapshot(&root, 5000);
+                    let snap = self.snapshot(&root, 5000, false);
                     if let Some((_, line, _)) = snap.items.iter().find(|(_, l, _)| l.to_lowercase().contains(&needle)) {
                         return Ok(format!("found after {}: {line}", secs(started.elapsed().as_millis() as u64)));
                     }
@@ -618,7 +722,7 @@ impl Ctx {
                         Some(e) => e.clone(),
                         None => this.root(&w)?,
                     };
-                    Ok(this.snapshot(&root, max).items.into_iter().map(|(_, t, _)| t).collect())
+                    Ok(this.snapshot(&root, max, false).items.into_iter().map(|(_, t, _)| t).collect())
                 };
                 let baseline = if !*from_now && scope_root.is_none() && self.cache_hwnd == w.hwnd && !self.last_lines.is_empty() {
                     self.last_lines.clone()
@@ -633,7 +737,7 @@ impl Ctx {
                     if now != baseline {
                         let (added, removed) = diff_lines(&baseline, &now);
                         // Refresh ids so the new controls can be used straight away.
-                        let full = self.read_into_cache(&w, self.config.max_read_items.max(1))?;
+                        let full = self.read_into_cache(&w, self.config.max_read_items.max(1), false)?;
                         let mut used = vec![false; full.items.len()];
                         let mut out = format!(
                             "changed after {} in {}: {} new, {} gone (ids below are from a fresh read_window)\n",
@@ -724,7 +828,7 @@ impl Ctx {
         let (target, filled) = if t.is_empty() {
             last.map_or((None, None), |u| (Some(u.element), u.filled))
         } else {
-            let e = self.find(&w, t)?;
+            let e = self.find_target(&w, t, true)?;
             let same = last.filter(|u| unsafe { self.auto.CompareElements(&u.element, &e) }.is_ok_and(|b| b.as_bool()));
             (Some(e), same.and_then(|u| u.filled))
         };
@@ -955,6 +1059,9 @@ impl Ctx {
             bail!("give an id or name, or x and y from a screenshot");
         }
         self.front(&w)?;
+        if let Some(e) = &elem {
+            bring_into_view(e);
+        }
         let (sx, sy) = match (&elem, point) {
             (Some(e), _) => {
                 let r = uia::node(e)?.rect;
@@ -1038,40 +1145,139 @@ impl Ctx {
         found
     }
 
-    fn scroll(&mut self, spec: &str, t: &Target, direction: &str, amount: u32) -> Result<String> {
+    fn scroll(&mut self, spec: &str, t: &Target, direction: Option<&str>, amount: u32, to: Option<&str>) -> Result<String> {
         self.check_not_stopped()?;
-        let (horizontal, forward) = match direction.trim().to_lowercase().as_str() {
-            "down" => (false, true),
-            "up" => (false, false),
-            "right" => (true, true),
-            "left" => (true, false),
-            o => bail!("unknown direction \"{o}\"; use up, down, left or right"),
+        let dir = direction.map(|d| d.trim().to_lowercase()).filter(|d| !d.is_empty());
+        let (horizontal, forward) = match dir.as_deref() {
+            Some("down") | None => (false, true),
+            Some("up") => (false, false),
+            Some("right") => (true, true),
+            Some("left") => (true, false),
+            Some(o) => bail!("unknown direction \"{o}\"; use up, down, left or right"),
         };
+        let to = to.map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty());
+        if dir.is_none() && to.is_none() {
+            bail!("give a direction (up, down, left, right) or to (top, bottom, a percentage, or view)");
+        }
         let amount = amount.clamp(1, 50);
         let w = self.window(spec)?;
+        if to.as_deref() == Some("view") {
+            if t.is_empty() {
+                bail!("to=\"view\" needs the control to bring into view, by id or name");
+            }
+            let e = self.find(&w, t)?;
+            let n = uia::node(&e)?;
+            let label = format!("{} \"{}\"", uia::type_name(n.ctype), uia::clip(n.name.trim(), 60));
+            if !bring_into_view(&e) {
+                bail!("{label} can't be scrolled into view here; scroll the page with a direction instead");
+            }
+            self.log("scroll", json!({ "window": w.summary(), "target": label, "to": "view" }));
+            return Ok(format!("scrolled {label} into view; read the window again to use it"));
+        }
         let start = if t.is_empty() { self.root(&w)? } else { self.find(&w, t)? };
+        if let Some(to) = &to {
+            let pct: f64 = match to.as_str() {
+                "top" | "start" | "left" => 0.0,
+                "bottom" | "end" | "right" => 100.0,
+                v => v
+                    .trim_end_matches('%')
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| anyhow!("unknown to \"{v}\"; use top, bottom, a percentage like 50, or view"))?
+                    .clamp(0.0, 100.0),
+            };
+            let Some((e, p)) = self.scrollable(&start, horizontal) else {
+                bail!("this area has no scroll position to jump to; scroll it with a direction and amount instead");
+            };
+            let (h, v) = if horizontal { (pct, UIA_ScrollPatternNoScroll) } else { (UIA_ScrollPatternNoScroll, pct) };
+            unsafe { p.SetScrollPercent(h, v) }?;
+            // Browsers report the new position a moment later.
+            let at = || unsafe { if horizontal { p.CurrentHorizontalScrollPercent() } else { p.CurrentVerticalScrollPercent() } }.unwrap_or(-1.0);
+            let mut now = at();
+            for _ in 0..30 {
+                if now < 0.0 || (now - pct).abs() < 1.0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                now = at();
+            }
+            let n = uia::node(&e)?;
+            let label = format!("{} \"{}\"", uia::type_name(n.ctype), uia::clip(n.name.trim(), 60));
+            self.log("scroll", json!({ "window": w.summary(), "target": label, "to": pct }));
+            let pos = if now >= 0.0 { format!(", now at {now:.0}%") } else { String::new() };
+            return Ok(format!("scrolled {label} to {pct:.0}%{pos}; read the window again to see what's visible"));
+        }
+        let direction = dir.as_deref().unwrap_or("down");
         if let Some((e, p)) = self.scrollable(&start, horizontal) {
+            let at = |p: &IUIAutomationScrollPattern| unsafe { if horizontal { p.CurrentHorizontalScrollPercent() } else { p.CurrentVerticalScrollPercent() } }.unwrap_or(-1.0);
+            let before = at(&p);
             let step: ScrollAmount = if forward { ScrollAmount_SmallIncrement } else { ScrollAmount_SmallDecrement };
             let (h, v) = if horizontal { (step, ScrollAmount_NoAmount) } else { (ScrollAmount_NoAmount, step) };
             for _ in 0..amount {
                 self.check_not_stopped()?;
                 unsafe { p.Scroll(h, v) }?;
             }
-            let pct = unsafe { if horizontal { p.CurrentHorizontalScrollPercent() } else { p.CurrentVerticalScrollPercent() } }.unwrap_or(-1.0);
+            let mut pct = at(&p);
+            for _ in 0..4 {
+                if pct < 0.0 || (pct - before).abs() >= 0.01 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                pct = at(&p);
+            }
             let n = uia::node(&e)?;
-            let label = format!("{} \"{}\"", uia::type_name(n.ctype), n.name.trim());
+            let label = format!("{} \"{}\"", uia::type_name(n.ctype), uia::clip(n.name.trim(), 60));
             self.log("scroll", json!({ "window": w.summary(), "target": label, "direction": direction, "amount": amount }));
+            if pct >= 0.0 && (pct - before).abs() < 0.01 {
+                let edge = if forward { "end" } else { "start" };
+                return Ok(format!("{label} didn't move: it's already at the {edge} ({pct:.0}%)"));
+            }
             let pos = if pct >= 0.0 { format!(", now at {pct:.0}%") } else { String::new() };
             return Ok(format!("scrolled {label} {direction} by {amount}{pos}; read the window again to see what's visible"));
         }
-        // No scroll pattern: turn the mouse wheel over the target.
+        // No scroll pattern: turn the mouse wheel over the target, or over a browser's page area.
         self.front(&w)?;
-        let r = uia::node(&start)?.rect;
-        let r = if r.right > r.left && r.bottom > r.top { r } else { capture::frame(w.handle()) };
-        let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        let frame = capture::frame(w.handle());
+        let area = match (t.is_empty(), win::web_content(w.handle())) {
+            (true, Some((_, r))) => r,
+            _ => {
+                let r = uia::node(&start)?.rect;
+                if r.right > r.left && r.bottom > r.top { r } else { frame }
+            }
+        };
+        // Keep to the part of the window that's on screen.
+        let area = RECT {
+            left: area.left.max(frame.left),
+            top: area.top.max(frame.top),
+            right: area.right.min(frame.right),
+            bottom: area.bottom.min(frame.bottom),
+        };
+        if !win::on_top_at_center(&w, area) {
+            bail!("another window covers the area to scroll, so the wheel wasn't turned");
+        }
+        let (cx, cy) = ((area.left + area.right) / 2, (area.top + area.bottom) / 2);
+        let before = capture::fingerprint(area);
         self.wait_for_free_keys()?;
         input::wheel(cx, cy, if forward { amount as i32 } else { -(amount as i32) }, horizontal)?;
         self.log("scroll", json!({ "window": w.summary(), "wheel": true, "direction": direction, "amount": amount }));
+        // Smooth scrolling takes a moment; watch for the picture to change.
+        let mut moved = before.is_none();
+        for _ in 0..8 {
+            if moved {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(75));
+            moved = capture::fingerprint(area) != before;
+        }
+        if !moved {
+            return Ok(format!(
+                "turned the mouse wheel {direction} {amount} notches over {}, but nothing on screen moved: it may \
+                 already be at the {}, or the pointer wasn't over a part that scrolls. Try scroll with an id or name, \
+                 or click inside the page and use press_keys (pagedown, home, end).",
+                w.process,
+                if forward { "end" } else { "start" }
+            ));
+        }
         Ok(format!("turned the mouse wheel {direction} {amount} notches over {}; read the window again to check", w.process))
     }
 

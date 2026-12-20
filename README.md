@@ -17,12 +17,12 @@ desktop app (Phase 2) works with typed and spoken tasks.
 | Tool | What it does |
 |---|---|
 | `list_windows` | Open windows, front-most first: handle, process, title, position |
-| `read_window` | A window's controls as an indented text outline, each with an id like `e12` |
+| `read_window` | A window's controls as an indented text outline, each with an id like `e12`; says what's off screen (`offscreen=true` lists it) |
 | `press` | Press a button, menu item, checkbox, tab, list item or link, by id or name |
 | `type_text` | Type into a window or a specific field, in the background where the app allows; or replace a field's value directly |
 | `press_keys` | Keys and shortcuts: `enter`, `ctrl+s`, `alt+f4`, `ctrl+a delete`, arrows, F-keys |
 | `click` | Real mouse click on a control or on x,y from a screenshot; right and double clicks |
-| `scroll` | Scroll a list, page or document; UI Automation first, mouse wheel otherwise |
+| `scroll` | Scroll a list, page or document by steps, or jump `to` top, bottom, a percentage, or a control (`view`); says when nothing moved |
 | `open_app` | Open an app by Start-menu name (`Calculator`, `Microsoft Edge`) or program (`notepad.exe`) |
 | `close_window` | Close a window like its X button (the app may ask to save) |
 | `focus_window` | Bring a window to the front |

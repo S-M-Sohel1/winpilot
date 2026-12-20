@@ -118,7 +118,15 @@ pub fn definitions() -> Vec<ToolDef> {
             name: "read_window",
             description: "Read a window's controls as an indented text outline with ids like e12 for press/type_text/click. \
                           Ids last until the next read_window of that window. Read again after the UI changes.",
-            parameters: object(json!({ "window": window(), "max_items": { "type": "integer", "description": "Most controls to list (default 400)." } }), json!({}), &["window"]),
+            parameters: object(
+                json!({
+                    "window": window(),
+                    "max_items": { "type": "integer", "description": "Most controls to list (default 400)." },
+                    "offscreen": { "type": "boolean", "description": "Also list controls scrolled out of view, such as fields further down a web page." }
+                }),
+                json!({}),
+                &["window"],
+            ),
         },
         ToolDef {
             name: "press",
@@ -163,15 +171,18 @@ pub fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "scroll",
-            description: "Scroll a list, page or document. Omit id/name to scroll the window's main area.",
+            description: "Scroll a list, page or document by steps in a direction, or jump with to: top, bottom, a \
+                          percentage, or view (brings the control given by id or name into view, even if read_window \
+                          didn't list it). Omit id/name to scroll the window's main area.",
             parameters: object(
                 json!({
                     "window": window(),
                     "direction": { "type": "string", "enum": ["up", "down", "left", "right"] },
-                    "amount": { "type": "integer", "description": "Steps, default 3." }
+                    "amount": { "type": "integer", "description": "Steps, default 3." },
+                    "to": { "type": "string", "description": "top, bottom, a percentage like 50, or view. Use instead of direction." }
                 }),
                 target_props(),
-                &["window", "direction"],
+                &["window"],
             ),
         },
         ToolDef {
@@ -238,7 +249,10 @@ impl Engine {
         };
         match name {
             "list_windows" => text(self.list_windows(opt_s(args, "filter"))),
-            "read_window" => text(s(args, "window").and_then(|w| self.read_window(w, opt_u(args, "max_items").map(|v| v as usize)))),
+            "read_window" => text(s(args, "window").and_then(|w| {
+                let offscreen = args.get("offscreen").and_then(Value::as_bool).unwrap_or(false);
+                self.read_window(w, opt_u(args, "max_items").map(|v| v as usize), offscreen)
+            })),
             "press" => text(s(args, "window").and_then(|w| self.press(w, target(args)))),
             "type_text" => text(s(args, "window").and_then(|w| {
                 let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
@@ -254,7 +268,7 @@ impl Engine {
                 self.click(w, target(args), point, opt_s(args, "button"), double)
             })),
             "scroll" => text(s(args, "window").and_then(|w| {
-                self.scroll(w, target(args), s(args, "direction")?, opt_u(args, "amount").unwrap_or(3) as u32)
+                self.scroll(w, target(args), opt_s(args, "direction"), opt_u(args, "amount").unwrap_or(3) as u32, opt_s(args, "to"))
             })),
             "open_app" => text(s(args, "name").and_then(|n| self.open_app(n))),
             "close_window" => text(s(args, "window").and_then(|w| self.close_window(w))),
