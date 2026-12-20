@@ -20,6 +20,8 @@ pub struct Settings {
     pub hotkey: String,
     /// Most tool calls per task.
     pub max_steps: u32,
+    /// Swap the bar for a small status bubble while a task runs.
+    pub bubble: bool,
 }
 
 impl Default for Settings {
@@ -32,6 +34,7 @@ impl Default for Settings {
             stt_model: "whisper-large-v3-turbo".into(),
             hotkey: "right ctrl".into(),
             max_steps: 25,
+            bubble: true,
         }
     }
 }

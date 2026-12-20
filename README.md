@@ -63,6 +63,11 @@ talk key (Right Ctrl by default), say the task and let go. An AI model plans the
 the same actions as the MCP server, with the same safety rules. The log under the bar shows each
 step. **Stop**, saying "stop", or Esc twice ends a task.
 
+While a task runs, the bar shrinks to a small status bubble at the top of the screen with the current
+step and a Stop button. It never takes the focus. Click it to get the bar back; the bar also returns
+when the task ends. If you keep the bar closed and only use your voice, the bubble shows the result
+for a few seconds. You can turn the bubble off in Settings.
+
 You can talk while it works: hold the talk key, or type in the bar, to change or add to the running
 task. Actions pause while you hold the key. Prefer speaking if the task is typing into another
 window: where background typing isn't possible, winpilot brings that window to the front.

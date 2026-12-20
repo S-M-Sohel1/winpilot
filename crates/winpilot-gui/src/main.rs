@@ -10,6 +10,7 @@ mod memory;
 mod secrets;
 mod settings;
 mod ui;
+mod views;
 mod voice;
 
 use anyhow::Result;
@@ -19,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use ui::{AboutWindow, Bar, SettingsWindow};
+use ui::{AboutWindow, Bar, Bubble, SettingsWindow};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN};
@@ -77,6 +78,7 @@ fn fill_settings(win: &SettingsWindow, s: &Settings) {
     win.set_llm_key("".into());
     win.set_llm_key_saved(secrets::get(secrets::Key::Llm).is_some());
     win.set_vision(s.vision);
+    win.set_bubble(s.bubble);
     win.set_stt_url(s.stt_base_url.clone().into());
     win.set_stt_model(s.stt_model.clone().into());
     win.set_stt_key("".into());
@@ -103,6 +105,8 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
 
     let bar = Bar::new()?;
+    let bubble = Bubble::new()?;
+    let views = views::Views::new(&bar, &bubble, settings.clone());
     let settings_win = SettingsWindow::new()?;
     let about_win = AboutWindow::new()?;
     about_win.set_version(env!("CARGO_PKG_VERSION").into());
@@ -124,6 +128,7 @@ fn main() -> Result<()> {
         let weak = bar.as_weak();
         let (settings, cancel, log, engine, memory) = (settings.clone(), cancel.clone(), log.clone(), engine.clone(), memory.clone());
         let inbox = inbox.clone();
+        let views = views.clone();
         let handle = rt.handle().clone();
         bar.on_run(move |task| {
             let task = task.trim().to_string();
@@ -139,6 +144,7 @@ fn main() -> Result<()> {
                     tracing::info!(text = %task, "said while working");
                     bar.set_status(format!("Got it: {task}").into());
                     inbox.push(task);
+                    views.task_running();
                 }
                 return;
             }
@@ -147,6 +153,7 @@ fn main() -> Result<()> {
             cancel.store(false, Ordering::Relaxed);
             log.lock().unwrap().clear();
             bar.set_busy(true);
+            views.task_running();
             bar.set_log("".into());
             bar.set_status(format!("Working on: {task}").into());
             let agent = agent::Agent {
@@ -242,14 +249,6 @@ fn main() -> Result<()> {
         });
     }
     {
-        let weak = bar.as_weak();
-        bar.on_hide_bar(move || {
-            if let Some(bar) = weak.upgrade() {
-                let _ = bar.hide();
-            }
-        });
-    }
-    {
         let (weak_s, settings) = (settings_win.as_weak(), settings.clone());
         bar.on_open_settings(move || {
             if let Some(win) = weak_s.upgrade() {
@@ -266,6 +265,7 @@ fn main() -> Result<()> {
             s.llm_base_url = win.get_llm_url().trim().to_string();
             s.llm_model = win.get_llm_model().trim().to_string();
             s.vision = win.get_vision();
+            s.bubble = win.get_bubble();
             s.stt_base_url = win.get_stt_url().trim().to_string();
             s.stt_model = win.get_stt_model().trim().to_string();
             let hk = win.get_hotkey().trim().to_lowercase();
@@ -351,6 +351,7 @@ fn main() -> Result<()> {
                         tracing::info!(seconds = clip.seconds, "recorded");
                         set(&weak, false, Some("Transcribing…".into()));
                         let s = settings.lock().unwrap().clone();
+                        let use_bubble = s.bubble;
                         let weak = weak.clone();
                         handle.spawn(async move {
                             let key = api_key("WINPILOT_STT_API_KEY", secrets::Key::Stt).unwrap_or_default();
@@ -360,8 +361,8 @@ fn main() -> Result<()> {
                                     Ok(text) if text.trim().is_empty() => bar.set_status("Didn't catch that. Hold the key and speak.".into()),
                                     Ok(text) => {
                                         tracing::info!(text = %text, "heard");
-                                        if !bar.get_busy() {
-                                            let _ = bar.show();
+                                        if !bar.get_busy() && !use_bubble {
+                                            bar.invoke_show_bar();
                                         }
                                         bar.invoke_run(text.into());
                                     }
@@ -406,7 +407,7 @@ fn main() -> Result<()> {
             let _ = slint::invoke_from_event_loop(move || {
                 if id == show_id {
                     if let Some(bar) = weak.upgrade() {
-                        let _ = bar.show();
+                        bar.invoke_show_bar();
                     }
                 } else if id == settings_id {
                     if let Some(win) = weak_s.upgrade() {
@@ -427,14 +428,13 @@ fn main() -> Result<()> {
         let weak = bar.as_weak();
         TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
             if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                let _ = weak.upgrade_in_event_loop(|bar| {
-                    let _ = if bar.window().is_visible() { bar.hide() } else { bar.show() };
-                });
+                let _ = weak.upgrade_in_event_loop(|bar| bar.invoke_toggle_bar());
             }
         }));
     }
 
     // Top centre of the primary screen.
+    views.prepare()?;
     bar.show()?;
     let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let bar_w = bar.window().size().width as i32;

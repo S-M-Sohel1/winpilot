@@ -70,7 +70,7 @@ Based on a review of similar projects (CursorTouch Windows-MCP, Terminator, Stor
    - Also fixed: hold-to-talk went dead while the app's own bar had the focus (raw input registered by winit).
    - Uses the newer UI Automation client, which lists multi-line classic text boxes as Document instead of Edit. Read speed with it: measure as part of item 3.
    - Not tested: Windows 11 Notepad, Electron apps, Firefox (always real keys).
-7. [ ] Small status bubble: replaces the large bar while a task runs.
+7. [x] Small status bubble: replaces the bar while a task runs (status, current step, Stop), never takes the focus; click it for the bar, which comes back when the task ends. With the bar closed, voice uses only the bubble. Setting `bubble` turns it off. App end-to-end check.
 8. [ ] Clipboard, drag, and saving a screenshot to a file: for moving calendar events and attaching pictures.
 9. [ ] OCR fallback: Windows' built-in OCR to read and click text in apps with poor UI Automation.
 10. [ ] Electron/Chromium apps: full control trees for VS Code, Slack, Teams, Discord, WhatsApp desktop; better web pages in Chrome/Edge.

@@ -1,4 +1,4 @@
-//! Slint windows: the floating bar and the settings window.
+//! Slint windows: the floating bar, the status bubble, and the settings and about windows.
 
 slint::slint! {
     #[edition = "1.19"]
@@ -10,7 +10,7 @@ slint::slint! {
         always-on-top: true;
         width: 520px;
         height: 170px;
-        background: #1e1f24;
+        background: root.repaint ? #1e1f24 : #1e1f25;
         init => { Palette.color-scheme = ColorScheme.dark; }
 
         in-out property <string> task;
@@ -25,7 +25,17 @@ slint::slint! {
         callback stop();
         callback new-conversation();
         callback open-settings();
+        callback show-bar();
         callback hide-bar();
+        callback toggle-bar();
+        // flipped to redraw everything after the window was hidden
+        in property <bool> repaint;
+        // the bubble mirrors these
+        callback state-changed();
+        changed status => { root.state-changed(); }
+        changed busy => { root.state-changed(); }
+        changed listening => { root.state-changed(); }
+        changed log => { root.state-changed(); }
         callback drag(length, length);
 
         VerticalLayout {
@@ -97,6 +107,76 @@ slint::slint! {
         }
     }
 
+    // What winpilot is doing, in a corner of the eye. Never takes the focus.
+    export component Bubble inherits Window {
+        title: "winpilot status";
+        no-frame: true;
+        always-on-top: true;
+        width: 380px;
+        height: 46px;
+        background: root.repaint ? #1e1f24 : #1e1f25;
+
+        in property <string> status;
+        in property <string> step;
+        in property <bool> busy;
+        in property <bool> listening;
+        in property <bool> repaint;
+        callback open();
+        callback stop();
+
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 8px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    background: root.listening ? #e5484d : root.busy ? #f5a524 : #30a46c;
+                }
+            }
+            TouchArea {
+                horizontal-stretch: 1;
+                mouse-cursor: pointer;
+                accessible-role: button;
+                accessible-label: "Open the bar";
+                accessible-action-default => { root.open(); }
+                clicked => { root.open(); }
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: root.listening ? "Listening… release the key when you're done." : root.status;
+                        color: #f0f0f0;
+                        font-size: 13px;
+                        overflow: elide;
+                    }
+                    if root.step != "": Text {
+                        text: root.step;
+                        color: #9aa0a6;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+            }
+            if root.busy: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 6px;
+                    background: stop-area.has-hover ? #e5484d : #33353c;
+                    accessible-role: button;
+                    accessible-label: "Stop";
+                    accessible-action-default => { root.stop(); }
+                    Rectangle { width: 10px; height: 10px; border-radius: 2px; background: #ffffff; }
+                    stop-area := TouchArea { mouse-cursor: pointer; clicked => { root.stop(); } }
+                }
+            }
+        }
+    }
+
     export component SettingsWindow inherits Window {
         title: "winpilot settings";
         width: 520px;
@@ -114,6 +194,7 @@ slint::slint! {
         in property <bool> stt-key-saved;
         in-out property <string> hotkey;
         in-out property <string> max-steps;
+        in-out property <bool> bubble;
         in property <string> message;
         callback save();
         callback close-window();
@@ -181,6 +262,7 @@ slint::slint! {
                         accessible-label: "Max steps"; text <=> root.max-steps; input-type: number; }
                 }
             }
+            CheckBox { text: "Shrink to a small status bubble while a task runs"; checked <=> root.bubble; }
             Text { text: root.message; color: #f5a524; wrap: word-wrap; }
             HorizontalLayout {
                 alignment: end;

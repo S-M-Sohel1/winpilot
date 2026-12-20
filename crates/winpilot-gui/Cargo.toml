@@ -13,14 +13,16 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["time", "macros"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
-slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2"] }
+slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-software", "accessibility", "compat-1-2", "raw-window-handle-06"] }
 tray-icon = "0.28"
+raw-window-handle = "0.6"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "multipart", "http2", "charset"] }
 cpal = "0.18"
 toml = "1"
 base64 = "0.22"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Dwm",
   "Win32_Security_Credentials",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",

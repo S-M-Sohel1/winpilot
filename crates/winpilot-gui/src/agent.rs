@@ -183,6 +183,7 @@ impl Agent {
             Ok(answer) => (Outcome::Finished(answer), Event::Done(answer.clone())),
             Err(Halt::Declined(why)) => (Outcome::Stopped(why), Event::Done(why.clone())),
             Err(Halt::Esc) => (Outcome::Stopped("the user pressed Esc twice"), Event::Halted(ESC_MSG.into())),
+            Err(Halt::Stopped(_)) if self.cancelled() => (Outcome::Stopped("the user pressed Stop"), Event::Done("Stopped.".into())),
             Err(Halt::Stopped(e)) => (Outcome::Stopped("the task was stopped or ran out of steps"), Event::Failed(format!("{e:#}"))),
             Err(Halt::Api(e)) => {
                 let hint = if start > 1 { " (if this keeps happening, press New to start fresh)" } else { "" };
@@ -261,7 +262,8 @@ impl Agent {
                 let engine = self.engine.clone();
                 let (n2, a2) = (name.clone(), args.clone());
                 let out = tokio::task::spawn_blocking(move || engine.call_tool(&n2, &a2)).await.map_err(|e| Halt::Stopped(e.into()))?;
-                if out.is_error {
+                // An interruption isn't a problem to show; the user caused it.
+                if out.is_error && !self.cancelled() && self.inbox.is_empty() {
                     report(Event::Step(format!("  ↳ {}", out.text.lines().next().unwrap_or(""))));
                 }
                 let halt = if out.is_error && self.engine.user_stopped() {
