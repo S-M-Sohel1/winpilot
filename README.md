@@ -18,7 +18,7 @@ desktop app (Phase 2) works with typed and spoken tasks.
 |---|---|
 | `list_windows` | Open windows, front-most first: handle, process, title, position |
 | `read_window` | A window's controls as an indented text outline, each with an id like `e12`; says what's off screen (`offscreen=true` lists it) |
-| `press` | Press a button, menu item, checkbox, tab, list item or link, by id or name |
+| `press` | Press a button, menu item, checkbox, tab, list item or link, by id or name; if it opens a dialog that waits for an answer, says which window opened |
 | `type_text` | Type into a window or a specific field, in the background where the app allows; or replace a field's value directly |
 | `press_keys` | Keys and shortcuts: `enter`, `ctrl+s`, `alt+f4`, `ctrl+a delete`, arrows, F-keys |
 | `click` | Real mouse click on a control or on x,y from a screenshot; right and double clicks |
@@ -26,7 +26,7 @@ desktop app (Phase 2) works with typed and spoken tasks.
 | `open_app` | Open an app by Start-menu name (`Calculator`, `Microsoft Edge`) or program (`notepad.exe`) |
 | `close_window` | Close a window like its X button (the app may ask to save) |
 | `focus_window` | Bring a window to the front |
-| `screenshot` | JPEG of one window, even when covered; shrunk to save tokens |
+| `screenshot` | JPEG of one window, even when covered; shrunk to save tokens; apps that ignore display scaling are scaled to fill the image |
 | `wait_for` | Wait for a window to change (returns only what's new, with ids), a control to appear, disappear or become enabled, text to show up, or a window to open or close |
 | `run_steps` | Up to 25 of the actions above (plus `wait`) in one call; stops at the first failure, decline or Esc twice |
 

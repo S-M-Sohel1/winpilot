@@ -11,12 +11,14 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, mpsc};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationScrollPattern, IUIAutomationTreeWalker,
     IUIAutomationWindowPattern, ScrollAmount, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
-    IUIAutomationScrollItemPattern, ScrollAmount_SmallIncrement, UIA_DocumentControlTypeId, UIA_ScrollItemPatternId,
+    IUIAutomationScrollItemPattern, ScrollAmount_SmallIncrement, UIA_DocumentControlTypeId, UIA_MenuBarControlTypeId, UIA_ScrollItemPatternId,
     UIA_ScrollPatternId, UIA_ScrollPatternNoScroll, UIA_WindowPatternId,
 };
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
@@ -128,7 +130,7 @@ impl Engine {
                 let _ = rtx.send(f(c));
             }))
             .map_err(|_| anyhow!("engine stopped"))?;
-        rrx.recv().map_err(|_| anyhow!("the action crashed; try again"))?
+        rrx.recv().map_err(|_| anyhow!("the action crashed; try again"))?.map_err(explain)
     }
 
     /// Open windows, one per line, front-most first. `filter` matches title or process.
@@ -408,8 +410,15 @@ impl Ctx {
     }
 
     fn root(&self, w: &WindowInfo) -> Result<IUIAutomationElement> {
-        unsafe { self.auto.ElementFromHandle(w.handle()) }
-            .map_err(|e| anyhow!("can't read {} (it may run as administrator): {e}", w.process))
+        unsafe { self.auto.ElementFromHandle(w.handle()) }.map_err(|e| {
+            // An elevated app can't be read from a normal one; otherwise Windows can't tell us more.
+            let elevated = win::is_elevated(w.pid).unwrap_or(false) && !win::is_elevated(std::process::id()).unwrap_or(false);
+            if elevated {
+                anyhow!("can't read {}: it runs as administrator and winpilot doesn't ({e})", w.process)
+            } else {
+                anyhow!("can't read {}: {e}", w.process)
+            }
+        })
     }
 
     /// Walks `root` and returns its listed controls: indent, text (without id) and element.
@@ -422,7 +431,9 @@ impl Ctx {
             let indent = *indent_at_depth.last().unwrap_or(&0);
             let hidden = depth > 0 && n.offscreen;
             if hidden && !include_offscreen {
-                if !n.name.trim().is_empty() || uia::is_interactive(n.ctype) {
+                // A hidden menu bar is the window's system menu, which no scrolling reveals.
+                let system_menu = n.ctype == UIA_MenuBarControlTypeId.0;
+                if !system_menu && (!n.name.trim().is_empty() || uia::is_interactive(n.ctype)) {
                     snap.offscreen += 1;
                 }
                 return false;
@@ -816,9 +827,39 @@ impl Ctx {
         self.check_not_stopped()?;
         self.mark(n.rect, marker::Shape::Box);
         self.check_not_stopped()?;
-        let how = match uia::press(&e)? {
-            Pressed::Done(how) => how.to_string(),
-            Pressed::NeedsClick => {
+        let before: Vec<isize> = win::list(false).iter().filter(|o| o.pid == w.pid).map(|o| o.hwnd).collect();
+        let own = unsafe { e.CurrentNativeWindowHandle() }.ok().filter(|h| !h.is_invalid() && win::is_push_button(*h));
+        let result = match own {
+            // A window message doesn't hold UI Automation for the app while a dialog from the click is open.
+            Some(h) => match win::click_button(h, PRESS_WAIT_MS as u32) {
+                Some(true) => Some(Pressed::Done("pressed")),
+                Some(false) => None,
+                None => bail!("{} isn't responding (it may be hung)", w.process),
+            },
+            None => press_in_background(&e)?,
+        };
+        let how = match result {
+            None => {
+                // The app is still inside its click handler: usually a dialog it opened, which waits for an answer.
+                let until = Instant::now() + Duration::from_millis(1000);
+                let opened = loop {
+                    let new: Vec<WindowInfo> =
+                        win::list(false).into_iter().filter(|o| o.pid == w.pid && !before.contains(&o.hwnd)).collect();
+                    if !new.is_empty() || Instant::now() >= until {
+                        break new;
+                    }
+                    sleep(Duration::from_millis(100));
+                };
+                self.log("press", json!({ "window": w.summary(), "control": label, "how": "pressed, app busy" }));
+                return Ok(if opened.is_empty() {
+                    format!("pressed {label} in {}; the app is still busy with it and hasn't answered yet. Wait, then read the window again", w.process)
+                } else {
+                    let list: Vec<String> = opened.iter().map(WindowInfo::summary).collect();
+                    format!("pressed {label} in {}; it opened {}, which waits for an answer. Read that window next", w.process, list.join(" and "))
+                });
+            }
+            Some(Pressed::Done(how)) => how.to_string(),
+            Some(Pressed::NeedsClick) => {
                 if !win::bring_to_front(w.handle()) {
                     bail!("{label} has no press action and the window couldn't be brought to the front for a click");
                 }
@@ -1373,5 +1414,47 @@ impl Ctx {
             ),
             jpeg: shot.jpeg,
         })
+    }
+}
+
+/// How long `press` waits for the app's click handler before reporting it as busy.
+const PRESS_WAIT_MS: u64 = 1500;
+
+struct SendElement(IUIAutomationElement);
+// SAFETY: the engine runs UI Automation in the multithreaded apartment, where elements may be used from any thread.
+unsafe impl Send for SendElement {}
+
+/// Presses on a helper thread, so an app that opens a modal dialog from the click doesn't hold the
+/// engine until the dialog closes. None if the app hasn't returned after [`PRESS_WAIT_MS`]; the
+/// helper finishes on its own when it does.
+fn press_in_background(e: &IUIAutomationElement) -> Result<Option<Pressed>> {
+    let (tx, rx) = mpsc::channel();
+    let el = SendElement(e.clone());
+    std::thread::Builder::new().name("winpilot-press".into()).spawn(move || {
+        let el = el;
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let _ = tx.send(uia::press(&el.0));
+    })?;
+    match rx.recv_timeout(Duration::from_millis(PRESS_WAIT_MS)) {
+        Ok(r) => r.map(Some),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(mpsc::RecvTimeoutError::Disconnected) => bail!("the press crashed; try again"),
+    }
+}
+
+/// Adds words to Windows error codes that would otherwise reach the caller as bare numbers.
+fn explain(e: anyhow::Error) -> anyhow::Error {
+    let text = format!("{e:#}");
+    let words = [
+        ("0x80131505", "the app didn't answer in time; it may be busy, or waiting on a dialog it opened (see list_windows)"),
+        ("0x80040201", "that control is gone; read the window again"),
+        ("0x80040200", "that control isn't enabled"),
+        ("0x80040202", "that control has no point that can be clicked"),
+        ("0x80131509", "the app refused that action on this control"),
+        ("0x80070005", "access denied"),
+    ];
+    match words.iter().find(|(code, _)| text.contains(code)) {
+        Some((_, w)) => anyhow!("{text} ({w})"),
+        None => e,
     }
 }

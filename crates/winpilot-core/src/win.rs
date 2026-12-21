@@ -4,13 +4,16 @@ use crate::config::norm_process;
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 use std::ffi::c_void;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, ERROR_TIMEOUT, GetLastError, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
+    OpenProcessToken, AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
+    BM_CLICK, GWL_STYLE, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
     BringWindowToTop, EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
     GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
@@ -54,6 +57,25 @@ pub fn process_name(pid: u32) -> String {
         }
         let path = String::from_utf16_lossy(&buf[..len as usize]);
         path.rsplit('\\').next().unwrap_or(&path).to_string()
+    }
+}
+
+/// Whether a process runs as administrator (elevated). None if Windows won't say.
+pub fn is_elevated(pid: u32) -> Option<bool> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut token = Default::default();
+        let opened = OpenProcessToken(h, TOKEN_QUERY, &mut token).is_ok();
+        let _ = CloseHandle(h);
+        if !opened {
+            return None;
+        }
+        let mut el = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(token, TokenElevation, Some(&mut el as *mut _ as *mut c_void), size_of::<TOKEN_ELEVATION>() as u32, &mut len)
+            .is_ok();
+        let _ = CloseHandle(token);
+        ok.then_some(el.TokenIsElevated != 0)
     }
 }
 
@@ -269,4 +291,31 @@ fn wait_front(hwnd: HWND) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     false
+}
+
+/// Whether `h` is a classic push button with its own window (Win32 or WinForms), not a check box,
+/// radio button or group box.
+pub fn is_push_button(h: HWND) -> bool {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
+    let class = String::from_utf16_lossy(&buf[..n]).to_ascii_lowercase();
+    if class != "button" && !(class.starts_with("windowsforms") && class.contains(".button.")) {
+        return false;
+    }
+    // BS_PUSHBUTTON, BS_DEFPUSHBUTTON, BS_OWNERDRAW, split and command-link buttons.
+    let kind = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32 & 0xF;
+    matches!(kind, 0 | 1 | 0xB..=0xF) && unsafe { IsWindowEnabled(h) }.as_bool()
+}
+
+/// Clicks a push button through its window message, waiting at most `wait_ms` for the app's click
+/// handler. Some(true) if it finished, Some(false) if it's still running (a dialog it opened usually
+/// keeps it there; the click still happens), None if the app is hung.
+pub fn click_button(h: HWND, wait_ms: u32) -> Option<bool> {
+    let mut res = 0usize;
+    let r = unsafe { SendMessageTimeoutW(h, BM_CLICK, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, wait_ms, Some(&mut res)) };
+    if r.0 != 0 {
+        return Some(true);
+    }
+    // ERROR_TIMEOUT: the handler is still running. Anything else: the app is hung or gone.
+    (unsafe { GetLastError() } == ERROR_TIMEOUT).then_some(false)
 }

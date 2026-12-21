@@ -6,10 +6,11 @@ use std::ffi::c_void;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS,
+    MONITOR_DEFAULTTONEAREST, MonitorFromWindow, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS,
     DeleteDC, DeleteObject, GetDC, GetDIBits, GetWindowDC, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, PW_RENDERFULLCONTENT};
 
 /// A screenshot plus how to map its pixels back to the screen.
@@ -74,6 +75,19 @@ pub fn fingerprint(r: RECT) -> Option<u64> {
     }
 }
 
+/// How much Windows enlarges this window as a bitmap: above 1.0 for apps that don't follow the
+/// screen's scaling (the window draws at its own size and Windows stretches it), else 1.0.
+pub fn bitmap_scale(hwnd: HWND) -> f64 {
+    unsafe {
+        let own = GetDpiForWindow(hwnd);
+        let (mut x, mut y) = (0u32, 0u32);
+        if own == 0 || GetDpiForMonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut x, &mut y).is_err() {
+            return 1.0;
+        }
+        (x as f64 / own as f64).max(1.0)
+    }
+}
+
 pub fn capture(hwnd: HWND, max_side: u32, quality: u8) -> Result<Shot> {
     unsafe {
         if IsIconic(hwnd).as_bool() {
@@ -112,25 +126,31 @@ pub fn capture(hwnd: HWND, max_side: u32, quality: u8) -> Result<Shot> {
             bail!("Windows couldn't capture this window");
         }
 
+        let mut full: ImageBuffer<Rgb<u8>, _> = ImageBuffer::from_raw(
+            w as u32,
+            h as u32,
+            bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect::<Vec<u8>>(),
+        )
+        .ok_or_else(|| anyhow!("bad capture buffer"))?;
+        // Apps that don't follow the screen's scaling draw at their own, smaller size into the top-left
+        // corner; stretch that part to the window's real size, as Windows does on screen.
+        let k = bitmap_scale(hwnd);
+        if k > 1.01 {
+            let (lw, lh) = (((w as f64) / k).round().max(1.0) as u32, ((h as f64) / k).round().max(1.0) as u32);
+            let part = image::imageops::crop_imm(&full, 0, 0, lw, lh).to_image();
+            full = image::imageops::resize(&part, w as u32, h as u32, FilterType::Triangle);
+        }
+
         // Crop the invisible border so image pixels line up with what the user sees.
         let f = frame(hwnd);
         let cx = (f.left - wr.left).clamp(0, w - 1) as u32;
         let cy = (f.top - wr.top).clamp(0, h - 1) as u32;
         let cw = ((f.right - f.left).min(w - cx as i32)).max(1) as u32;
         let ch = ((f.bottom - f.top).min(h - cy as i32)).max(1) as u32;
-        let mut rgb = Vec::with_capacity((cw * ch * 3) as usize);
-        for y in cy..cy + ch {
-            let row = (y * w as u32 * 4) as usize;
-            for x in cx..cx + cw {
-                let i = row + (x * 4) as usize;
-                rgb.extend_from_slice(&[bgra[i + 2], bgra[i + 1], bgra[i]]);
-            }
-        }
-        if rgb.chunks(3).all(|p| p == [0, 0, 0]) {
+        let img = image::imageops::crop_imm(&full, cx, cy, cw, ch).to_image();
+        if img.pixels().all(|p| p.0 == [0, 0, 0]) {
             bail!("the capture came back black (some apps block screenshots)");
         }
-        let img: ImageBuffer<Rgb<u8>, _> =
-            ImageBuffer::from_raw(cw, ch, rgb).ok_or_else(|| anyhow!("bad capture buffer"))?;
         let longest = cw.max(ch);
         let (img, scale) = if longest > max_side {
             let s = max_side as f64 / longest as f64;
