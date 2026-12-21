@@ -200,6 +200,13 @@ pub fn on_top_at_center(w: &WindowInfo, r: RECT) -> bool {
     unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) }.0 as isize == w.hwnd
 }
 
+/// Whether a top-level window belongs to a Chromium-based app (Chrome, Edge, Electron apps).
+pub fn is_chromium(top: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(top, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n]).starts_with("Chrome_WidgetWin_")
+}
+
 /// The page area of a Chromium-based window (Chrome, Edge, Electron apps): the largest visible
 /// render widget child, with its screen rectangle.
 pub fn web_content(top: HWND) -> Option<(HWND, RECT)> {
