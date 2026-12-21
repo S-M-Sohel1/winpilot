@@ -47,8 +47,8 @@ pub const MAX_STEPS: usize = 25;
 const MAX_WAIT_MS: u64 = 10_000;
 /// Tools a step may use: actions and reads, not screenshots or nested runs.
 const STEP_TOOLS: &[&str] = &[
-    "list_windows", "read_window", "press", "type_text", "press_keys", "click", "scroll", "open_app",
-    "close_window", "focus_window", "wait", "wait_for",
+    "list_windows", "read_window", "press", "type_text", "press_keys", "click", "drag", "scroll", "open_app",
+    "close_window", "focus_window", "clipboard", "wait", "wait_for",
 ];
 
 pub const WAIT_FOR_DESCRIPTION: &str = "Wait until something happens in a window instead of reading it again and again. \
@@ -86,7 +86,7 @@ pub fn run_steps_schema() -> Value {
                 "type": "array",
                 "maxItems": MAX_STEPS,
                 "description": "Actions to run in order. Each is {\"tool\": name, \"args\": {...}} with the same args as that tool. \
-                                Tools: press, type_text, press_keys, click, scroll, open_app, focus_window, close_window, \
+                                Tools: press, type_text, press_keys, click, drag, scroll, open_app, focus_window, close_window, clipboard, \
                                 list_windows, read_window, and wait ({\"ms\": 500}).",
                 "items": {
                     "type": "object",
@@ -170,6 +170,40 @@ pub fn definitions() -> Vec<ToolDef> {
             ),
         },
         ToolDef {
+            name: "drag",
+            description: "Drag with the real mouse from a control or point to another control or point, e.g. to move a \
+                          calendar event, a file or a slider. Points are x,y pixels of the window's latest screenshot. \
+                          to_window drops into another window (both points must be visible).",
+            parameters: object(
+                json!({
+                    "window": window(),
+                    "from_id": { "type": "string" }, "from_name": { "type": "string" },
+                    "from_x": { "type": "number" }, "from_y": { "type": "number" },
+                    "to_id": { "type": "string" }, "to_name": { "type": "string" },
+                    "to_x": { "type": "number" }, "to_y": { "type": "number" },
+                    "to_window": { "type": "string", "description": "Window to drop into, if not the same one; to_id/to_name/to_x/to_y refer to it." }
+                }),
+                json!({}),
+                &["window"],
+            ),
+        },
+        ToolDef {
+            name: "clipboard",
+            description: "Read the clipboard (text, a picture's size, or copied files), or write text, files (pasted as \
+                          attachments or copies) or a picture from a file to it. Then paste with press_keys ctrl+v. \
+                          Writing replaces what the user had copied.",
+            parameters: object(
+                json!({
+                    "action": { "type": "string", "enum": ["read", "write"] },
+                    "text": { "type": "string" },
+                    "files": { "type": "array", "items": { "type": "string" }, "description": "Full paths." },
+                    "image": { "type": "string", "description": "Full path of a .png or .jpg to copy as a picture." }
+                }),
+                json!({}),
+                &["action"],
+            ),
+        },
+        ToolDef {
             name: "scroll",
             description: "Scroll a list, page or document by steps in a direction, or jump with to: top, bottom, a \
                           percentage, or view (brings the control given by id or name into view, even if read_window \
@@ -219,7 +253,15 @@ pub fn definitions() -> Vec<ToolDef> {
         ToolDef {
             name: "screenshot",
             description: "Screenshot one window. Use only when read_window shows too little (images, canvases, custom-drawn apps).",
-            parameters: object(json!({ "window": window(), "max_side": { "type": "integer" } }), json!({}), &["window"]),
+            parameters: object(
+                json!({
+                    "window": window(),
+                    "max_side": { "type": "integer" },
+                    "save_to": { "type": "string", "description": "Also save the full-size picture: a full .png/.jpg path or a folder. Never overwrites." }
+                }),
+                json!({}),
+                &["window"],
+            ),
         },
     ]
 }
@@ -273,7 +315,23 @@ impl Engine {
             "open_app" => text(s(args, "name").and_then(|n| self.open_app(n))),
             "close_window" => text(s(args, "window").and_then(|w| self.close_window(w))),
             "focus_window" => text(s(args, "window").and_then(|w| self.focus_window(w))),
-            "screenshot" => match s(args, "window").and_then(|w| self.screenshot(w, opt_u(args, "max_side").map(|v| v as u32))) {
+            "drag" => text(s(args, "window").and_then(|w| {
+                let t = |p: &str| Target { id: opt_s(args, &format!("{p}_id")), name: opt_s(args, &format!("{p}_name")), control_type: None };
+                let pt = |p: &str| {
+                    args.get(format!("{p}_x")).and_then(Value::as_f64).zip(args.get(format!("{p}_y")).and_then(Value::as_f64))
+                };
+                self.drag(w, t("from"), pt("from"), t("to"), pt("to"), opt_s(args, "to_window"))
+            })),
+            "clipboard" => text(s(args, "action").and_then(|a| {
+                let files = args
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .map(|v| v.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                let txt = args.get("text").and_then(Value::as_str).map(str::to_string);
+                self.clipboard(a, txt, files, opt_s(args, "image"))
+            })),
+            "screenshot" => match s(args, "window").and_then(|w| self.screenshot(w, opt_u(args, "max_side").map(|v| v as u32), opt_s(args, "save_to"))) {
                 Ok(shot) => ToolOutput { text: shot.text, jpeg: Some(shot.jpeg), is_error: false },
                 Err(e) => ToolOutput { text: format!("{e:#}"), jpeg: None, is_error: true },
             },
@@ -369,7 +427,7 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), defs.len());
-        assert_eq!(defs.len(), 13);
+        assert_eq!(defs.len(), 15);
         for d in &defs {
             assert_eq!(d.parameters["type"], "object", "{}", d.name);
             for r in d.parameters["required"].as_array().unwrap() {

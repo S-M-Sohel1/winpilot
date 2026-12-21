@@ -22,11 +22,13 @@ desktop app (Phase 2) works with typed and spoken tasks.
 | `type_text` | Type into a window or a specific field, in the background where the app allows; or replace a field's value directly |
 | `press_keys` | Keys and shortcuts: `enter`, `ctrl+s`, `alt+f4`, `ctrl+a delete`, arrows, F-keys |
 | `click` | Real mouse click on a control or on x,y from a screenshot; right and double clicks |
+| `drag` | Real mouse drag from a control or point to another, also into another window (move a calendar event, a file, a slider) |
 | `scroll` | Scroll a list, page or document by steps, or jump `to` top, bottom, a percentage, or a control (`view`); says when nothing moved |
 | `open_app` | Open an app by Start-menu name (`Calculator`, `Microsoft Edge`) or program (`notepad.exe`) |
 | `close_window` | Close a window like its X button (the app may ask to save) |
 | `focus_window` | Bring a window to the front |
-| `screenshot` | JPEG of one window, even when covered; shrunk to save tokens; apps that ignore display scaling are scaled to fill the image |
+| `clipboard` | Read the clipboard (text, picture size, copied files), or write text, files or a picture to paste; content apps mark private isn't read |
+| `screenshot` | JPEG of one window, even when covered; shrunk to save tokens; apps that ignore display scaling are scaled to fill the image; `save_to` saves the full-size picture to a file |
 | `wait_for` | Wait for a window to change (returns only what's new, with ids), a control to appear, disappear or become enabled, text to show up, or a window to open or close |
 | `run_steps` | Up to 25 of the actions above (plus `wait`) in one call; stops at the first failure, decline or Esc twice |
 

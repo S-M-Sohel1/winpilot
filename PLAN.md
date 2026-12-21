@@ -71,7 +71,8 @@ Based on a review of similar projects (CursorTouch Windows-MCP, Terminator, Stor
    - Uses the newer UI Automation client, which lists multi-line classic text boxes as Document instead of Edit. Read speed with it: measure as part of item 3.
    - Not tested: Windows 11 Notepad, Electron apps, Firefox (always real keys).
 7. [x] Small status bubble: replaces the bar while a task runs (status, current step, Stop), never takes the focus; click it for the bar, which comes back when the task ends. With the bar closed, voice uses only the bubble. Setting `bubble` turns it off. App end-to-end check.
-8. [ ] Clipboard, drag, and saving a screenshot to a file: for moving calendar events and attaching pictures.
+8. [x] Clipboard, drag, and saving a screenshot to a file: for moving calendar events and attaching pictures.
+   - `clipboard` reads text, a picture's size or copied files, skips content marked private (password managers), and writes text, files (as Explorer copies them, so pasting attaches them) or a picture. `drag` uses the real mouse, also into another window. `screenshot save_to` never overwrites a file.
 9. [ ] OCR fallback: Windows' built-in OCR to read and click text in apps with poor UI Automation.
 10. [ ] Electron/Chromium apps: full control trees for VS Code, Slack, Teams, Discord, WhatsApp desktop; better web pages in Chrome/Edge.
    - Done early, from issues reported while driving Edge: a page that isn't exposed yet is woken and read again; read_window says how many controls are off screen and how far a page is scrolled, and offscreen=true lists them; scroll can jump (top, bottom, a percentage) or bring a control into view by name; a click on an off-screen control scrolls to it first; a mouse-wheel scroll checks the screen and says when nothing moved; type_text by name prefers a field over its label.

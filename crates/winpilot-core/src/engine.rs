@@ -3,6 +3,7 @@
 use crate::config::Config;
 use crate::control::Control;
 use crate::uia::{self, Pressed};
+use crate::clipboard;
 use crate::win::{self, WindowInfo};
 use crate::{apps, background, capture, keys, input, log, marker, stop};
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -192,9 +193,21 @@ impl Engine {
         self.run(move |c| c.close_window(&window))
     }
 
-    /// A JPEG of one window, longest side at most `max_side` pixels.
-    pub fn screenshot(&self, window: String, max_side: Option<u32>) -> Result<Screenshot> {
-        self.run(move |c| c.screenshot(&window, max_side))
+    /// A JPEG of one window, longest side at most `max_side` pixels. `save_to` also saves the full-size
+    /// picture to that file (.png or .jpg) or into that folder; it never overwrites a file.
+    pub fn screenshot(&self, window: String, max_side: Option<u32>, save_to: Option<String>) -> Result<Screenshot> {
+        self.run(move |c| c.screenshot(&window, max_side, save_to.as_deref()))
+    }
+
+    /// Reads the clipboard (`action` "read"), or writes exactly one of text, files or a picture file to it ("write").
+    pub fn clipboard(&self, action: String, text: Option<String>, files: Vec<String>, image: Option<String>) -> Result<String> {
+        self.run(move |c| c.clipboard(&action, text.as_deref(), &files, image.as_deref()))
+    }
+
+    /// Drags with the real mouse from a control or screenshot point to another one, in the same window
+    /// or in `to_window`.
+    pub fn drag(&self, window: String, from: Target, from_point: Option<(f64, f64)>, to: Target, to_point: Option<(f64, f64)>, to_window: Option<String>) -> Result<String> {
+        self.run(move |c| c.drag(&window, &from, from_point, &to, to_point, to_window.as_deref()))
     }
 }
 
@@ -1114,41 +1127,11 @@ impl Ctx {
             bail!("give an id or name, or x and y from a screenshot");
         }
         self.front(&w)?;
-        if let Some(e) = &elem {
-            bring_into_view(e);
-        }
-        let (sx, sy) = match (&elem, point) {
-            (Some(e), _) => {
-                let r = uia::node(e)?.rect;
-                if r.right <= r.left || r.bottom <= r.top {
-                    bail!("that control has no on-screen position");
-                }
-                ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
-            }
-            (None, Some((x, y))) => {
-                let f = capture::frame(w.handle());
-                let (origin, scale) = self.shots.get(&w.hwnd).copied().unwrap_or(((f.left, f.top), 1.0));
-                let p = (origin.0 + (x / scale).round() as i32, origin.1 + (y / scale).round() as i32);
-                if p.0 < f.left || p.0 >= f.right || p.1 < f.top || p.1 >= f.bottom {
-                    bail!("({x}, {y}) is outside the window; use coordinates from its latest screenshot");
-                }
-                p
-            }
-            _ => unreachable!(),
-        };
-        let pt = POINT { x: sx, y: sy };
-        let top = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) };
-        if top.0 as isize != w.hwnd {
+        let (sx, sy) = self.point_for(&w, elem.as_ref(), point)?;
+        if root_at((sx, sy)) != w.hwnd {
             bail!("another window covers that point; it wasn't clicked");
         }
-        let hit = match &elem {
-            Some(e) => Some(e.clone()),
-            None => unsafe { self.auto.ElementFromPoint(pt) }.ok(),
-        };
-        let (label, name) = match hit.as_ref().and_then(|e| uia::node(e).ok()) {
-            Some(n) => (format!("{} \"{}\"", uia::type_name(n.ctype), n.name.trim()), n.name),
-            None => (format!("the point {sx},{sy}"), String::new()),
-        };
+        let (label, name) = self.label_at(elem.as_ref(), (sx, sy));
         if let Some(msg) = self.confirm_risky(&w, &label, &name, "click") {
             return Ok(msg);
         }
@@ -1402,18 +1385,169 @@ impl Ctx {
         ))
     }
 
-    fn screenshot(&mut self, spec: &str, max_side: Option<u32>) -> Result<Screenshot> {
+    /// Screen point of a control, or of x,y in the window's latest screenshot. The window must be in front.
+    fn point_for(&self, w: &WindowInfo, elem: Option<&IUIAutomationElement>, point: Option<(f64, f64)>) -> Result<(i32, i32)> {
+        if let Some(e) = elem {
+            bring_into_view(e);
+            let r = uia::node(e)?.rect;
+            if r.right <= r.left || r.bottom <= r.top {
+                bail!("that control has no on-screen position");
+            }
+            return Ok(((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+        }
+        let (x, y) = point.ok_or_else(|| anyhow!("give an id or name, or x and y from a screenshot"))?;
+        let f = capture::frame(w.handle());
+        let (origin, scale) = self.shots.get(&w.hwnd).copied().unwrap_or(((f.left, f.top), 1.0));
+        let p = (origin.0 + (x / scale).round() as i32, origin.1 + (y / scale).round() as i32);
+        if p.0 < f.left || p.0 >= f.right || p.1 < f.top || p.1 >= f.bottom {
+            bail!("({x}, {y}) is outside {}; use coordinates from its latest screenshot", w.process);
+        }
+        Ok(p)
+    }
+
+    /// Describes what's at a screen point: the given control, or whatever control is there.
+    fn label_at(&self, elem: Option<&IUIAutomationElement>, (x, y): (i32, i32)) -> (String, String) {
+        let hit = match elem {
+            Some(e) => Some(e.clone()),
+            None => unsafe { self.auto.ElementFromPoint(POINT { x, y }) }.ok(),
+        };
+        match hit.as_ref().and_then(|e| uia::node(e).ok()) {
+            Some(n) => (format!("{} \"{}\"", uia::type_name(n.ctype), n.name.trim()), n.name),
+            None => (format!("the point {x},{y}"), String::new()),
+        }
+    }
+
+    fn drag(&mut self, spec: &str, from: &Target, from_pt: Option<(f64, f64)>, to: &Target, to_pt: Option<(f64, f64)>, to_window: Option<&str>) -> Result<String> {
+        self.check_not_stopped()?;
+        self.unfocused = None;
         let w = self.window(spec)?;
-        let shot = capture::capture(w.handle(), max_side.unwrap_or(1280).clamp(200, 2560), 70)?;
-        self.shots.insert(w.hwnd, (shot.origin, shot.scale));
-        self.log("screenshot", json!({ "window": w.summary(), "w": shot.width, "h": shot.height }));
-        Ok(Screenshot {
-            text: format!(
-                "{} screenshot {}x{} px. To click something in it, call click with this window and x,y in these image pixels.",
-                w.summary(), shot.width, shot.height
-            ),
-            jpeg: shot.jpeg,
+        let w2 = match to_window {
+            Some(t) => self.window(t)?,
+            None => w.clone(),
+        };
+        if from.is_empty() && from_pt.is_none() {
+            bail!("say where to start: from_id, from_name, or from_x and from_y from a screenshot");
+        }
+        if to.is_empty() && to_pt.is_none() {
+            bail!("say where to drop: to_id, to_name, or to_x and to_y from a screenshot");
+        }
+        let src = if from.is_empty() { None } else { Some(self.find(&w, from)?) };
+        let dst = if to.is_empty() { None } else { Some(self.find(&w2, to)?) };
+        if w2.hwnd != w.hwnd {
+            self.front(&w2)?;
+        }
+        self.front(&w)?;
+        let a = self.point_for(&w, src.as_ref(), from_pt)?;
+        let b = self.point_for(&w2, dst.as_ref(), to_pt)?;
+        if root_at(a) != w.hwnd {
+            bail!("another window covers the start point; nothing was dragged");
+        }
+        if root_at(b) != w2.hwnd {
+            bail!("another window covers the drop point; move the windows so both points show. Nothing was dragged");
+        }
+        let (from_label, from_name) = self.label_at(src.as_ref(), a);
+        let (to_label, _) = self.label_at(dst.as_ref(), b);
+        if let Some(msg) = self.confirm_risky(&w, &from_label, &from_name, "drag") {
+            return Ok(msg);
+        }
+        self.mark(marker::point(a.0, a.1), marker::Shape::Ring);
+        self.mark(marker::point(b.0, b.1), marker::Shape::Ring);
+        self.front(&w)?;
+        self.wait_for_free_keys()?;
+        if win::foreground_root() != w.hwnd {
+            bail!("focus moved to another window, so nothing was dragged");
+        }
+        input::drag(a, b)?;
+        self.log("drag", json!({ "window": w.summary(), "from": from_label, "to": to_label, "to_window": w2.summary() }));
+        Ok(if w2.hwnd != w.hwnd {
+            format!("dragged {from_label} from {} to {to_label} in {}", w.process, w2.summary())
+        } else {
+            format!("dragged {from_label} to {to_label} in {}", w.process)
         })
+    }
+
+    fn clipboard(&mut self, action: &str, text: Option<&str>, files: &[String], image: Option<&str>) -> Result<String> {
+        self.check_not_stopped()?;
+        match action.trim().to_ascii_lowercase().as_str() {
+            "read" | "get" | "paste" => {
+                let c = clipboard::read()?;
+                self.log("clipboard", json!({ "action": "read" }));
+                Ok(match c {
+                    clipboard::Content::Text { text, cut } => {
+                        let more = if cut { "\n… cut here; the clipboard holds more" } else { "" };
+                        format!("the clipboard holds text ({} characters):\n{text}{more}", text.chars().count())
+                    }
+                    clipboard::Content::Files(f) => format!("the clipboard holds {} copied file(s):\n{}", f.len(), f.join("\n")),
+                    clipboard::Content::Image { width, height } => {
+                        format!("the clipboard holds a picture, {width}x{height} px; paste it into an app and screenshot that to see it")
+                    }
+                    clipboard::Content::Private => "the clipboard holds something an app marked private (like a password from a password \
+                         manager), so winpilot didn't read it"
+                        .to_string(),
+                    clipboard::Content::Empty => "the clipboard is empty".to_string(),
+                    clipboard::Content::Other => "the clipboard holds something other than text, files or a picture".to_string(),
+                })
+            }
+            "write" | "set" | "copy" => {
+                let given = text.is_some() as u8 + !files.is_empty() as u8 + image.is_some() as u8;
+                if given != 1 {
+                    bail!("give exactly one of text, files or image to write");
+                }
+                if let Some(t) = text {
+                    clipboard::write_text(t)?;
+                    self.log("clipboard", json!({ "action": "write", "chars": t.chars().count() }));
+                    return Ok(format!("copied {} characters of text; paste with press_keys ctrl+v", t.chars().count()));
+                }
+                if let Some(i) = image {
+                    let path = existing_path(i)?;
+                    let img = image::open(&path).map_err(|e| anyhow!("can't open {} as a picture: {e}", path.display()))?.to_rgb8();
+                    clipboard::write_image(&img)?;
+                    self.log("clipboard", json!({ "action": "write", "image": path }));
+                    return Ok(format!(
+                        "copied the picture {} ({}x{}); paste with press_keys ctrl+v",
+                        path.display(),
+                        img.width(),
+                        img.height()
+                    ));
+                }
+                let paths = files.iter().map(|f| existing_path(f)).collect::<Result<Vec<_>>>()?;
+                clipboard::write_files(&paths)?;
+                self.log("clipboard", json!({ "action": "write", "files": paths }));
+                let list: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+                Ok(format!(
+                    "copied {} file(s) as Explorer does: {}. Paste with press_keys ctrl+v to attach or copy them",
+                    paths.len(),
+                    list.join(", ")
+                ))
+            }
+            other => bail!("action must be read or write, not \"{other}\""),
+        }
+    }
+
+    fn screenshot(&mut self, spec: &str, max_side: Option<u32>, save_to: Option<&str>) -> Result<Screenshot> {
+        let w = self.window(spec)?;
+        let (img, origin) = capture::grab(w.handle())?;
+        let saved = match save_to {
+            Some(p) => {
+                let path = save_path(p, &w.process)?;
+                img.save(&path).map_err(|e| anyhow!("couldn't save {}: {e}", path.display()))?;
+                Some(path)
+            }
+            None => None,
+        };
+        let shot = capture::encode(&img, origin, max_side.unwrap_or(1280).clamp(200, 2560), 70)?;
+        self.shots.insert(w.hwnd, (shot.origin, shot.scale));
+        self.log("screenshot", json!({ "window": w.summary(), "w": shot.width, "h": shot.height, "saved": saved }));
+        let mut text = format!(
+            "{} screenshot {}x{} px. To click something in it, call click with this window and x,y in these image pixels.",
+            w.summary(),
+            shot.width,
+            shot.height
+        );
+        if let Some(p) = saved {
+            let _ = write!(text, " Saved the full-size picture ({}x{}) to {}", img.width(), img.height(), p.display());
+        }
+        Ok(Screenshot { text, jpeg: shot.jpeg })
     }
 }
 
@@ -1457,4 +1591,56 @@ fn explain(e: anyhow::Error) -> anyhow::Error {
         Some((_, w)) => anyhow!("{text} ({w})"),
         None => e,
     }
+}
+
+/// The top-level window at a screen point.
+fn root_at((x, y): (i32, i32)) -> isize {
+    unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) }.0 as isize
+}
+
+/// A full path that exists, for files to put on the clipboard.
+fn existing_path(spec: &str) -> Result<std::path::PathBuf> {
+    let p = std::path::PathBuf::from(spec.trim());
+    if !p.is_absolute() {
+        bail!("{spec} isn't a full path; give one like C:\\Users\\Name\\Pictures\\photo.png");
+    }
+    if !p.exists() {
+        bail!("{} doesn't exist", p.display());
+    }
+    Ok(p)
+}
+
+/// Where to save a screenshot: the file given, or a new file in the folder given. Never overwrites.
+fn save_path(spec: &str, process: &str) -> Result<std::path::PathBuf> {
+    let p = std::path::PathBuf::from(spec.trim());
+    if !p.is_absolute() {
+        bail!("save_to must be a full path like C:\\Users\\Name\\Pictures\\shot.png, or a folder");
+    }
+    let path = if p.is_dir() || spec.trim().ends_with(['\\', '/']) {
+        if !p.is_dir() {
+            bail!("the folder {} doesn't exist", p.display());
+        }
+        let stem: String = process.trim_end_matches(".exe").chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let base = format!("winpilot-{stem}-{:04}{:02}{:02}-{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+        let mut path = p.join(format!("{base}.png"));
+        let mut n = 2;
+        while path.exists() {
+            path = p.join(format!("{base}-{n}.png"));
+            n += 1;
+        }
+        path
+    } else {
+        p
+    };
+    if !matches!(path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("png" | "jpg" | "jpeg")) {
+        bail!("save_to must end in .png or .jpg, or be a folder");
+    }
+    if path.exists() {
+        bail!("{} already exists; winpilot doesn't overwrite files, so pick another name", path.display());
+    }
+    if !path.parent().is_some_and(|d| d.is_dir()) {
+        bail!("the folder for {} doesn't exist", path.display());
+    }
+    Ok(path)
 }

@@ -164,7 +164,7 @@ fn every_action_on_a_test_window() {
     unsafe { GetWindowRect(HWND(tw.button as *mut c_void), &mut br).unwrap() };
     assert!(o.contains("\"clicked 2\""), "click said: {r}\nbutton rect {br:?}\n{o}");
 
-    let shot = e.screenshot(win.clone(), Some(2560)).unwrap();
+    let shot = e.screenshot(win.clone(), Some(2560), None).unwrap();
     assert_eq!(&shot.jpeg[..2], &[0xFF, 0xD8], "not a JPEG");
     let (mut frame, mut br) = (RECT::default(), RECT::default());
     unsafe {
@@ -366,7 +366,8 @@ fn held_ctrl_pauses_typing_and_interrupts_end_actions() {
     // Ctrl goes down partway through: typing waits for it, and every letter still arrives.
     let t0 = std::time::Instant::now();
     let (e2, w2, id2) = (e.clone(), win.clone(), edit.clone());
-    let typing = std::thread::spawn(move || e2.type_text(w2, by_id(&id2), text.into(), false, false));
+    // Real keys: background typing sends no key presses, so a held key rightly doesn't pause it.
+    let typing = std::thread::spawn(move || e2.type_text(w2, by_id(&id2), text.into(), false, true));
     std::thread::sleep(Duration::from_millis(800));
     ctrl(false);
     std::thread::sleep(Duration::from_millis(1500));

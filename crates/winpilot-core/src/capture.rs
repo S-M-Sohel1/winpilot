@@ -1,7 +1,7 @@
 //! Window screenshots with PrintWindow (works for covered windows), shrunk and JPEG-encoded.
 
 use anyhow::{Result, anyhow, bail};
-use image::{ImageBuffer, Rgb, imageops::FilterType};
+use image::{ImageBuffer, Rgb, RgbImage, imageops::FilterType};
 use std::ffi::c_void;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
@@ -88,7 +88,8 @@ pub fn bitmap_scale(hwnd: HWND) -> f64 {
     }
 }
 
-pub fn capture(hwnd: HWND, max_side: u32, quality: u8) -> Result<Shot> {
+/// The window at full size as the user sees it, and the screen position of its top-left pixel.
+pub fn grab(hwnd: HWND) -> Result<(RgbImage, (i32, i32))> {
     unsafe {
         if IsIconic(hwnd).as_bool() {
             bail!("the window is minimized; call focus_window first");
@@ -151,16 +152,24 @@ pub fn capture(hwnd: HWND, max_side: u32, quality: u8) -> Result<Shot> {
         if img.pixels().all(|p| p.0 == [0, 0, 0]) {
             bail!("the capture came back black (some apps block screenshots)");
         }
+        Ok((img, (wr.left + cx as i32, wr.top + cy as i32)))
+    }
+}
+
+/// Shrinks a capture to `max_side` and encodes it as JPEG.
+pub fn encode(img: &RgbImage, origin: (i32, i32), max_side: u32, quality: u8) -> Result<Shot> {
+    {
+        let (cw, ch) = img.dimensions();
         let longest = cw.max(ch);
         let (img, scale) = if longest > max_side {
             let s = max_side as f64 / longest as f64;
             let (nw, nh) = (((cw as f64) * s).round().max(1.0) as u32, ((ch as f64) * s).round().max(1.0) as u32);
-            (image::imageops::resize(&img, nw, nh, FilterType::Triangle), s)
+            (image::imageops::resize(img, nw, nh, FilterType::Triangle), s)
         } else {
-            (img, 1.0)
+            (img.clone(), 1.0)
         };
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality).encode_image(&img)?;
-        Ok(Shot { width: img.width(), height: img.height(), jpeg, origin: (wr.left + cx as i32, wr.top + cy as i32), scale })
+        Ok(Shot { width: img.width(), height: img.height(), jpeg, origin, scale })
     }
 }

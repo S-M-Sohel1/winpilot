@@ -6,13 +6,15 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS,
-    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
     MapVirtualKeyExW, SendInput, VIRTUAL_KEY, VK_CAPITAL, VK_RETURN,
     VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_TAB, VkKeyScanExW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos,
+};
 
 /// Tags our own injected events.
 pub(crate) const MARK: usize = 0x5750_4C54;
@@ -222,4 +224,59 @@ pub fn wheel(x: i32, y: i32, notches: i32, horizontal: bool) -> Result<()> {
         }
         Ok(())
     })
+}
+
+/// A real pointer move to screen coordinates (physical pixels), as a mouse would make it.
+fn move_to(x: i32, y: i32) -> INPUT {
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2),
+        )
+    };
+    let mut i = mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0);
+    i.Anonymous.mi.dx = ((x - vx) as i64 * 65535 / (vw - 1) as i64) as i32;
+    i.Anonymous.mi.dy = ((y - vy) as i64 * 65535 / (vh - 1) as i64) as i32;
+    i
+}
+
+/// Drags with the left button from one screen point to another in small steps, so apps see a real
+/// drag, then puts the pointer back where the user left it.
+pub fn drag(from: (i32, i32), to: (i32, i32)) -> Result<()> {
+    use std::thread::sleep;
+    use std::time::Duration;
+    let mut old = POINT::default();
+    let had_old = unsafe { GetCursorPos(&mut old) }.is_ok();
+    let mut down = false;
+    let r = (|| {
+        send(&[move_to(from.0, from.1)])?;
+        sleep(Duration::from_millis(40));
+        send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
+        down = true;
+        sleep(Duration::from_millis(120));
+        const STEPS: i32 = 24;
+        for i in 1..=STEPS {
+            let x = from.0 + (to.0 - from.0) * i / STEPS;
+            let y = from.1 + (to.1 - from.1) * i / STEPS;
+            send(&[move_to(x, y)])?;
+            sleep(Duration::from_millis(15));
+        }
+        // Let the drop target notice the pointer before letting go.
+        sleep(Duration::from_millis(200));
+        send(&[move_to(to.0, to.1)])?;
+        sleep(Duration::from_millis(50));
+        send(&[mouse(MOUSEEVENTF_LEFTUP, 0)])?;
+        down = false;
+        Ok(())
+    })();
+    if down {
+        let _ = send(&[mouse(MOUSEEVENTF_LEFTUP, 0)]);
+    }
+    sleep(Duration::from_millis(60));
+    if had_old {
+        let _ = unsafe { SetCursorPos(old.x, old.y) };
+    }
+    r
 }

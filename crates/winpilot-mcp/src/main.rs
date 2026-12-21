@@ -125,6 +125,46 @@ struct ScreenshotArgs {
     window: String,
     /// Longest side of the image in pixels (default 1280, 200-2560). Smaller is cheaper.
     max_side: Option<u32>,
+    /// Also save the full-size picture: a full path ending in .png or .jpg, or a folder (a name is
+    /// made up). Never overwrites an existing file.
+    save_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DragArgs {
+    /// Window to drag in: a handle like 0x1A2B, a process name, or title text.
+    window: String,
+    /// Control to drag, by id from read_window.
+    from_id: Option<String>,
+    /// Control to drag, by name.
+    from_name: Option<String>,
+    /// Start X in pixels of this window's latest screenshot (with from_y).
+    from_x: Option<f64>,
+    /// Start Y in pixels of this window's latest screenshot.
+    from_y: Option<f64>,
+    /// Control to drop on, by id (in to_window if given).
+    to_id: Option<String>,
+    /// Control to drop on, by name.
+    to_name: Option<String>,
+    /// Drop X in pixels of the latest screenshot of the drop window (with to_y).
+    to_x: Option<f64>,
+    /// Drop Y in pixels of the latest screenshot of the drop window.
+    to_y: Option<f64>,
+    /// Another window to drop into; both points must be visible on screen.
+    to_window: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ClipboardArgs {
+    /// "read" or "write".
+    action: String,
+    /// For write: text to copy.
+    text: Option<String>,
+    /// For write: full paths of files to copy, as Explorer does; pasting then attaches or copies them.
+    #[serde(default)]
+    files: Vec<String>,
+    /// For write: full path of a .png or .jpg to copy as a picture.
+    image: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -227,6 +267,30 @@ impl WinPilot {
     }
 
     #[tool(
+        description = "Drag with the real mouse from a control (from_id/from_name) or point (from_x, from_y in \
+                       screenshot pixels) to another control or point, e.g. to move a calendar event, a file, a \
+                       slider or a card. to_window drops into another window; both points must be visible. Moves \
+                       the pointer, then puts it back."
+    )]
+    async fn drag(&self, Parameters(a): Parameters<DragArgs>) -> CallToolResult {
+        let e = self.engine.clone();
+        let from = Target { id: a.from_id, name: a.from_name, control_type: None };
+        let to = Target { id: a.to_id, name: a.to_name, control_type: None };
+        call(move || e.drag(a.window, from, a.from_x.zip(a.from_y), to, a.to_x.zip(a.to_y), a.to_window)).await
+    }
+
+    #[tool(
+        description = "Read the clipboard (its text, a picture's size, or the copied files), or write to it: text, \
+                       files (pasting then attaches or copies them, e.g. into a chat or email) or a picture from a \
+                       .png/.jpg file. Paste with press_keys ctrl+v. Writing replaces what the user had copied. \
+                       Content apps mark private, like passwords, isn't read."
+    )]
+    async fn clipboard(&self, Parameters(a): Parameters<ClipboardArgs>) -> CallToolResult {
+        let e = self.engine.clone();
+        call(move || e.clipboard(a.action, a.text, a.files, a.image)).await
+    }
+
+    #[tool(
         description = "Scroll a list, page or document up/down/left/right by steps, or jump with to: top, bottom, \
                        a percentage, or view (brings a control into view by id or name). Uses UI Automation \
                        scrolling when available, otherwise the mouse wheel, and says when nothing moved. \
@@ -255,12 +319,13 @@ impl WinPilot {
 
     #[tool(
         description = "Screenshot one window as a JPEG (works even if it's partly covered). Use when read_window \
-                       shows too little, e.g. custom-drawn apps, images, canvases. Costs more tokens than read_window.",
+                       shows too little, e.g. custom-drawn apps, images, canvases. Costs more tokens than read_window. \
+                       save_to also saves the full-size picture to a file, e.g. to attach it somewhere.",
         annotations(read_only_hint = true)
     )]
     async fn screenshot(&self, Parameters(a): Parameters<ScreenshotArgs>) -> CallToolResult {
         let e = self.engine.clone();
-        match tokio::task::spawn_blocking(move || e.screenshot(a.window, a.max_side)).await {
+        match tokio::task::spawn_blocking(move || e.screenshot(a.window, a.max_side, a.save_to)).await {
             Ok(Ok(shot)) => CallToolResult::success(vec![
                 ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(&shot.jpeg), "image/jpeg"),
                 ContentBlock::text(shot.text),
@@ -273,7 +338,7 @@ impl WinPilot {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct Step {
-    /// press, type_text, press_keys, click, scroll, open_app, focus_window, close_window, list_windows,
+    /// press, type_text, press_keys, click, drag, scroll, open_app, focus_window, close_window, clipboard, list_windows,
     /// read_window, or wait.
     tool: String,
     /// The same arguments that tool takes; for wait, {"ms": 500}.
