@@ -207,7 +207,7 @@ impl WinPilot {
         description = "Read a window's controls as text: an indented outline of buttons, menus, fields, \
                        lists and their values, each with an id like e12 to use with press and type_text. \
                        Ids are valid until the next read_window of that window. Read again after the UI changes. \
-                       Off-screen controls are left out unless offscreen=true; the result says how many.",
+                       Off-screen controls are left out unless offscreen=true; the result says which lists and panes scroll.",
         annotations(read_only_hint = true)
     )]
     async fn read_window(&self, Parameters(a): Parameters<ReadWindowArgs>) -> CallToolResult {

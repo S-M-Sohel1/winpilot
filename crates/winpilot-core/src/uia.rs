@@ -3,7 +3,7 @@
 use anyhow::{Result, anyhow};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VariantClear};
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_R8, VariantClear};
 use windows::core::Interface;
 
 pub struct Node {
@@ -16,6 +16,8 @@ pub struct Node {
     pub rect: RECT,
     /// Read from a cache request: `value` reads the cached Value first.
     pub cached: bool,
+    /// Vertical scroll position in percent when only part of the content shows. Only from a cache request.
+    pub scroll: Option<f64>,
 }
 
 pub fn node(e: &IUIAutomationElement) -> Result<Node> {
@@ -29,6 +31,7 @@ pub fn node(e: &IUIAutomationElement) -> Result<Node> {
             password: e.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false),
             rect: e.CurrentBoundingRectangle().unwrap_or_default(),
             cached: false,
+            scroll: None,
         })
     }
 }
@@ -45,12 +48,28 @@ fn cached_node(e: &IUIAutomationElement) -> Result<Node> {
             password: e.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false),
             rect: e.CachedBoundingRectangle().unwrap_or_default(),
             cached: true,
+            scroll: cached_scroll(e),
         })
     }
 }
 
-/// Builds a cache request for everything a walk reads, over the whole control-view subtree.
-pub fn tree_request(auto: &IUIAutomation) -> Result<IUIAutomationCacheRequest> {
+/// The cached vertical scroll position, if the element scrolls and shows only part of its content.
+fn cached_scroll(e: &IUIAutomationElement) -> Option<f64> {
+    if cached_bool(e, UIA_IsScrollPatternAvailablePropertyId) != Some(true)
+        || cached_bool(e, UIA_ScrollVerticallyScrollablePropertyId) != Some(true)
+    {
+        return None;
+    }
+    let num = |id| cached_variant(e, id, |v| unsafe { (v.Anonymous.Anonymous.vt == VT_R8).then(|| v.Anonymous.Anonymous.Anonymous.dblVal) });
+    let view = num(UIA_ScrollVerticalViewSizePropertyId)?;
+    let pct = num(UIA_ScrollVerticalScrollPercentPropertyId)?;
+    (view > 0.0 && view < 99.5 && pct >= 0.0).then_some(pct)
+}
+
+/// Builds a cache request for everything a walk reads, over the control-view subtree. With
+/// `onscreen_only` the app leaves out off-screen controls and everything under them, which is far
+/// faster for long lists (only the visible rows come back).
+pub fn tree_request(auto: &IUIAutomation, onscreen_only: bool) -> Result<IUIAutomationCacheRequest> {
     unsafe {
         let r = auto.CreateCacheRequest()?;
         for id in [
@@ -63,11 +82,21 @@ pub fn tree_request(auto: &IUIAutomation) -> Result<IUIAutomationCacheRequest> {
             UIA_BoundingRectanglePropertyId,
             UIA_ValueValuePropertyId,
             UIA_IsValuePatternAvailablePropertyId,
+            UIA_IsScrollPatternAvailablePropertyId,
+            UIA_ScrollVerticallyScrollablePropertyId,
+            UIA_ScrollVerticalViewSizePropertyId,
+            UIA_ScrollVerticalScrollPercentPropertyId,
         ] {
             r.AddProperty(id)?;
         }
         r.SetTreeScope(TreeScope_Subtree)?;
-        r.SetTreeFilter(&auto.ControlViewCondition()?)?;
+        let control_view = auto.ControlViewCondition()?;
+        if onscreen_only {
+            let onscreen = auto.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &VARIANT::from(false))?;
+            r.SetTreeFilter(&auto.CreateAndCondition(&control_view, &onscreen)?)?;
+        } else {
+            r.SetTreeFilter(&control_view)?;
+        }
         Ok(r)
     }
 }

@@ -227,8 +227,9 @@ struct Unfocused {
 pub struct Ctx {
     auto: IUIAutomation,
     walker: IUIAutomationTreeWalker,
-    /// One cache request for whole-tree reads.
+    /// One cache request for whole-tree reads, and one that leaves out off-screen controls.
     tree_request: Option<IUIAutomationCacheRequest>,
+    onscreen_request: Option<IUIAutomationCacheRequest>,
     config: Config,
     control: Arc<Control>,
     /// The window and control last filled without giving it focus. The next keys are meant for it.
@@ -280,16 +281,20 @@ fn vertical_scroll(e: &IUIAutomationElement) -> Option<f64> {
 
 impl Ctx {
     /// Walks the control view under `root`: one cache request when the app supports it,
-    /// otherwise element by element.
-    fn walk(&self, root: &IUIAutomationElement, visit: impl FnMut(&IUIAutomationElement, &uia::Node, usize) -> bool) {
+    /// otherwise element by element. With `onscreen_only` the cache request already leaves out
+    /// off-screen controls (the visitor still has to skip them on the slow path). Returns whether
+    /// the cache request was used.
+    fn walk(&self, root: &IUIAutomationElement, onscreen_only: bool, visit: impl FnMut(&IUIAutomationElement, &uia::Node, usize) -> bool) -> bool {
         let mut visit = visit;
-        if let Some(req) = &self.tree_request
+        let req = if onscreen_only { &self.onscreen_request } else { &self.tree_request };
+        if let Some(req) = req
             && std::env::var_os("WINPILOT_NO_CACHE").is_none()
             && uia::walk_cached(req, root, MAX_WALK, &mut visit).is_some()
         {
-            return;
+            return true;
         }
         uia::walk(&self.walker, root, MAX_WALK, visit);
+        false
     }
 }
 
@@ -301,6 +306,10 @@ struct Snapshot {
     offscreen: usize,
     /// Listed documents: item index and element, for the scroll position hint.
     docs: Vec<(usize, IUIAutomationElement)>,
+    /// Other controls showing part of their content: item index (None if not listed) and scroll percent.
+    scrollers: Vec<(Option<usize>, f64)>,
+    /// Off-screen controls were left out by the app, so `offscreen` couldn't count them.
+    filtered: bool,
 }
 
 /// Lines in `new` but not `old`, and in `old` but not `new`, counting repeats.
@@ -342,8 +351,9 @@ impl Ctx {
                 .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))?
         };
         let walker = unsafe { auto.ControlViewWalker()? };
-        let tree_request = uia::tree_request(&auto).ok();
-        Ok(Self { auto, walker, tree_request, config, control, unfocused: None, cache_hwnd: 0, cache: Vec::new(), last_lines: Vec::new(), shots: HashMap::new() })
+        let tree_request = uia::tree_request(&auto, false).ok();
+        let onscreen_request = uia::tree_request(&auto, true).ok();
+        Ok(Self { auto, walker, tree_request, onscreen_request, config, control, unfocused: None, cache_hwnd: 0, cache: Vec::new(), last_lines: Vec::new(), shots: HashMap::new() })
     }
 
     fn log(&self, action: &str, detail: serde_json::Value) {
@@ -439,7 +449,7 @@ impl Ctx {
         let mut snap = Snapshot::default();
         // Indent by listed ancestors only; unnamed layout panes stay invisible.
         let mut indent_at_depth: Vec<usize> = vec![0];
-        self.walk(root, |e, n, depth| {
+        let cached = self.walk(root, !include_offscreen, |e, n, depth| {
             indent_at_depth.truncate(depth + 1);
             let indent = *indent_at_depth.last().unwrap_or(&0);
             let hidden = depth > 0 && n.offscreen;
@@ -452,7 +462,8 @@ impl Ctx {
                 return false;
             }
             let val = uia::value(e, n, 200);
-            let listed = depth > 0 && (!n.name.trim().is_empty() || uia::is_interactive(n.ctype) || val.is_some());
+            // Scrolling containers get an id even without a name, so they can be scrolled.
+            let listed = depth > 0 && (!n.name.trim().is_empty() || uia::is_interactive(n.ctype) || val.is_some() || n.scroll.is_some());
             if listed {
                 if snap.items.len() >= max {
                     snap.truncated = true;
@@ -482,9 +493,16 @@ impl Ctx {
                 }
                 snap.items.push((indent, text, e.clone()));
             }
+            if let Some(pct) = n.scroll
+                && !hidden
+                && n.ctype != UIA_DocumentControlTypeId.0
+            {
+                snap.scrollers.push((listed.then(|| snap.items.len() - 1), pct));
+            }
             indent_at_depth.push(if listed { indent + 1 } else { indent });
             true
         });
+        snap.filtered = cached && !include_offscreen;
         snap
     }
 
@@ -535,7 +553,9 @@ impl Ctx {
         }
         self.log("read_window", json!({ "window": w.summary(), "items": self.cache.len() }));
         let mut out = format!("window {}\n", w.summary());
-        if snap.items.is_empty() {
+        if w.minimized && !offscreen {
+            out.push_str("(the window is minimized, so its content isn't on screen; call focus_window, then read it again)\n");
+        } else if snap.items.is_empty() {
             out.push_str("(no readable controls: the app may draw its own UI; try screenshot)\n");
         }
         for (i, (indent, text, _)) in snap.items.iter().enumerate() {
@@ -547,23 +567,32 @@ impl Ctx {
         if let Some(m) = page_missing {
             let _ = writeln!(out, "{m}");
         }
+        let more = |pct: f64| match pct {
+            p if p < 0.5 => "more below".to_string(),
+            p if p > 99.5 => "more above".to_string(),
+            p => format!("at {p:.0}%, more above and below"),
+        };
+        let mut scrolls = 0;
         for (i, e) in &snap.docs {
             if let Some(pct) = vertical_scroll(e) {
-                let more = match pct {
-                    p if p < 0.5 => "more below".to_string(),
-                    p if p > 99.5 => "more above".to_string(),
-                    p => format!("at {p:.0}%, more above and below"),
-                };
-                let _ = writeln!(out, "… e{} scrolls: {more}", i + 1);
+                let _ = writeln!(out, "… e{} scrolls: {}", i + 1, more(pct));
+                scrolls += 1;
             }
         }
+        for (i, pct) in snap.scrollers.iter().take(5) {
+            match i {
+                Some(i) => writeln!(out, "… e{} scrolls: {}", i + 1, more(*pct)),
+                None => writeln!(out, "… an area without an id scrolls: {}", more(*pct)),
+            }
+            .ok();
+            scrolls += 1;
+        }
+        let how = "scroll to them (scroll with to=\"bottom\" or to=\"view\" and a name), or read again with \
+                   offscreen=true to list them too";
         if snap.offscreen > 0 {
-            let _ = writeln!(
-                out,
-                "… at least {} more controls are off screen and not listed; scroll to them (scroll with to=\"bottom\" \
-                 or to=\"view\" and a name), or read again with offscreen=true to list them too",
-                snap.offscreen
-            );
+            let _ = writeln!(out, "… at least {} more controls are off screen and not listed; {how}", snap.offscreen);
+        } else if snap.filtered && scrolls > 0 {
+            let _ = writeln!(out, "… controls scrolled out of view aren't listed; {how}");
         }
         Ok(out)
     }
@@ -580,7 +609,7 @@ impl Ctx {
         let want_type = control_type.map(str::to_lowercase);
         // Best first: exact typable, partial typable (only when typing), exact, partial.
         let mut found: [Option<IUIAutomationElement>; 4] = Default::default();
-        self.walk(root, |e, n, depth| {
+        self.walk(root, !offscreen, |e, n, depth| {
             if found[0].is_some() || (!typing && found[2].is_some()) {
                 return false;
             }
