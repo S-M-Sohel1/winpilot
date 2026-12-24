@@ -47,7 +47,7 @@ pub const MAX_STEPS: usize = 25;
 const MAX_WAIT_MS: u64 = 10_000;
 /// Tools a step may use: actions and reads, not screenshots or nested runs.
 const STEP_TOOLS: &[&str] = &[
-    "list_windows", "read_window", "press", "type_text", "press_keys", "click", "drag", "scroll", "open_app",
+    "list_windows", "read_window", "read_text", "press", "type_text", "press_keys", "click", "drag", "scroll", "open_app",
     "close_window", "focus_window", "clipboard", "wait", "wait_for",
 ];
 
@@ -87,7 +87,7 @@ pub fn run_steps_schema() -> Value {
                 "maxItems": MAX_STEPS,
                 "description": "Actions to run in order. Each is {\"tool\": name, \"args\": {...}} with the same args as that tool. \
                                 Tools: press, type_text, press_keys, click, drag, scroll, open_app, focus_window, close_window, clipboard, \
-                                list_windows, read_window, and wait ({\"ms\": 500}).",
+                                list_windows, read_window, read_text, and wait ({\"ms\": 500}).",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -129,6 +129,17 @@ pub fn definitions() -> Vec<ToolDef> {
             ),
         },
         ToolDef {
+            name: "read_text",
+            description: "Read the text shown in a window with Windows' OCR, as phrases with ids like t3 that click accepts. \
+                          For apps whose controls read_window can't see (custom-drawn apps, games, remote desktops, \
+                          pictures). Works on covered windows. OCR can misread; prefer read_window when it lists controls.",
+            parameters: object(
+                json!({ "window": window(), "max_items": { "type": "integer", "description": "Most phrases to list (default 400)." } }),
+                json!({}),
+                &["window"],
+            ),
+        },
+        ToolDef {
             name: "press",
             description: "Press a button, menu item, checkbox, tab, list item or link by id or name, without moving the mouse.",
             parameters: object(json!({ "window": window() }), target_props(), &["window"]),
@@ -156,11 +167,13 @@ pub fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "click",
-            description: "Real mouse click on a control (id/name) or at x,y pixels of the window's latest screenshot. \
-                          Prefer press; use click for canvases, custom-drawn apps and right-click menus.",
+            description: "Real mouse click on a control (id/name), on text read by OCR (a t id from read_text, or text \
+                          to find), or at x,y pixels of the window's latest screenshot. Prefer press; use click for \
+                          canvases, custom-drawn apps and right-click menus.",
             parameters: object(
                 json!({
                     "window": window(),
+                    "text": { "type": "string", "description": "Text on screen to click, found by OCR: exact phrase first, then partial." },
                     "x": { "type": "number" }, "y": { "type": "number" },
                     "button": { "type": "string", "enum": ["left", "right", "middle"] },
                     "double": { "type": "boolean" }
@@ -279,7 +292,8 @@ fn opt_u(args: &Value, key: &str) -> Option<u64> {
 }
 
 fn target(args: &Value) -> Target {
-    Target { id: opt_s(args, "id"), name: opt_s(args, "name"), control_type: opt_s(args, "control_type") }
+    // Not `text`: type_text and wait_for use it for something else. Only click reads it as a target.
+    Target { id: opt_s(args, "id"), name: opt_s(args, "name"), control_type: opt_s(args, "control_type"), text: None }
 }
 
 impl Engine {
@@ -295,6 +309,7 @@ impl Engine {
                 let offscreen = args.get("offscreen").and_then(Value::as_bool).unwrap_or(false);
                 self.read_window(w, opt_u(args, "max_items").map(|v| v as usize), offscreen)
             })),
+            "read_text" => text(s(args, "window").and_then(|w| self.read_text(w, opt_u(args, "max_items").map(|v| v as usize)))),
             "press" => text(s(args, "window").and_then(|w| self.press(w, target(args)))),
             "type_text" => text(s(args, "window").and_then(|w| {
                 let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
@@ -307,7 +322,8 @@ impl Engine {
             "click" => text(s(args, "window").and_then(|w| {
                 let point = args.get("x").and_then(Value::as_f64).zip(args.get("y").and_then(Value::as_f64));
                 let double = args.get("double").and_then(Value::as_bool).unwrap_or(false);
-                self.click(w, target(args), point, opt_s(args, "button"), double)
+                let t = Target { text: opt_s(args, "text"), ..target(args) };
+                self.click(w, t, point, opt_s(args, "button"), double)
             })),
             "scroll" => text(s(args, "window").and_then(|w| {
                 self.scroll(w, target(args), opt_s(args, "direction"), opt_u(args, "amount").unwrap_or(3) as u32, opt_s(args, "to"))
@@ -316,7 +332,7 @@ impl Engine {
             "close_window" => text(s(args, "window").and_then(|w| self.close_window(w))),
             "focus_window" => text(s(args, "window").and_then(|w| self.focus_window(w))),
             "drag" => text(s(args, "window").and_then(|w| {
-                let t = |p: &str| Target { id: opt_s(args, &format!("{p}_id")), name: opt_s(args, &format!("{p}_name")), control_type: None };
+                let t = |p: &str| Target { id: opt_s(args, &format!("{p}_id")), name: opt_s(args, &format!("{p}_name")), control_type: None, text: None };
                 let pt = |p: &str| {
                     args.get(format!("{p}_x")).and_then(Value::as_f64).zip(args.get(format!("{p}_y")).and_then(Value::as_f64))
                 };
@@ -427,7 +443,7 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), defs.len());
-        assert_eq!(defs.len(), 15);
+        assert_eq!(defs.len(), 16);
         for d in &defs {
             assert_eq!(d.parameters["type"], "object", "{}", d.name);
             for r in d.parameters["required"].as_array().unwrap() {

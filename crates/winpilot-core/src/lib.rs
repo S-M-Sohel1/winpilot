@@ -14,6 +14,7 @@ mod input;
 mod keys;
 mod log;
 mod marker;
+mod ocr;
 mod stop;
 pub mod tools;
 mod uia;

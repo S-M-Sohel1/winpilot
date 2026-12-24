@@ -88,6 +88,15 @@ pub fn bitmap_scale(hwnd: HWND) -> f64 {
     }
 }
 
+/// The effective DPI of the monitor a window is on (96 at 100% scaling).
+pub fn monitor_dpi(hwnd: HWND) -> u32 {
+    let (mut x, mut y) = (0u32, 0u32);
+    match unsafe { GetDpiForMonitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut x, &mut y) } {
+        Ok(()) if x > 0 => x,
+        _ => 96,
+    }
+}
+
 /// The window at full size as the user sees it, and the screen position of its top-left pixel.
 pub fn grab(hwnd: HWND) -> Result<(RgbImage, (i32, i32))> {
     unsafe {

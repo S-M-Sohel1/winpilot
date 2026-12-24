@@ -60,6 +60,19 @@ pub fn process_name(pid: u32) -> String {
     }
 }
 
+/// A short description of any top-level window: process and title.
+pub fn describe(hwnd: isize) -> String {
+    let h = HWND(hwnd as *mut core::ffi::c_void);
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(h, &mut buf).max(0) as usize;
+        let title = String::from_utf16_lossy(&buf[..n]);
+        if title.is_empty() { process_name(pid) } else { format!("{} \"{title}\"", process_name(pid)) }
+    }
+}
+
 /// Whether a process runs as administrator (elevated). None if Windows won't say.
 pub fn is_elevated(pid: u32) -> Option<bool> {
     unsafe {

@@ -29,6 +29,14 @@ struct ReadWindowArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ReadTextArgs {
+    /// Window to read: a handle like 0x1A2B from list_windows, a process name (notepad), or title text.
+    window: String,
+    /// Most phrases to list (default 400).
+    max_items: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct PressArgs {
     /// Window: a handle like 0x1A2B, a process name, or title text.
     window: String,
@@ -83,6 +91,8 @@ struct ClickArgs {
     name: Option<String>,
     /// Narrows a name search to one control type.
     control_type: Option<String>,
+    /// Text on screen to click, found by OCR (exact phrase first, then partial). Or pass a t id from read_text as id.
+    text: Option<String>,
     /// X in pixels of this window's latest screenshot (use with y instead of id/name).
     x: Option<f64>,
     /// Y in pixels of this window's latest screenshot.
@@ -216,13 +226,25 @@ impl WinPilot {
     }
 
     #[tool(
+        description = "Read the text shown in a window with Windows' built-in OCR, as phrases with ids like t3 \
+                       that click accepts (click id=\"t3\"). For apps whose controls read_window can't see: \
+                       custom-drawn apps, games, remote desktops, pictures. Works on covered windows. OCR can \
+                       misread; prefer read_window when it lists controls.",
+        annotations(read_only_hint = true)
+    )]
+    async fn read_text(&self, Parameters(a): Parameters<ReadTextArgs>) -> CallToolResult {
+        let e = self.engine.clone();
+        call(move || e.read_text(a.window, a.max_items)).await
+    }
+
+    #[tool(
         description = "Press a control (button, menu item, checkbox, tab, list item, link) by id or name. \
                        Uses UI Automation without moving the mouse; falls back to a real click. \
                        Controls named Delete/Pay/Send/Submit ask the user first."
     )]
     async fn press(&self, Parameters(a): Parameters<PressArgs>) -> CallToolResult {
         let e = self.engine.clone();
-        let t = Target { id: a.id, name: a.name, control_type: a.control_type };
+        let t = Target { id: a.id, name: a.name, control_type: a.control_type, text: None };
         call(move || e.press(a.window, t)).await
     }
 
@@ -234,7 +256,7 @@ impl WinPilot {
     )]
     async fn type_text(&self, Parameters(a): Parameters<TypeTextArgs>) -> CallToolResult {
         let e = self.engine.clone();
-        let t = Target { id: a.id, name: a.name, control_type: a.control_type };
+        let t = Target { id: a.id, name: a.name, control_type: a.control_type, text: None };
         call(move || e.type_text(a.window, t, a.text, a.replace, a.real_keys)).await
     }
 
@@ -255,13 +277,13 @@ impl WinPilot {
     }
 
     #[tool(
-        description = "Click with the real mouse: a control by id/name, or x,y in pixels of the window's latest \
-                       screenshot. Supports right and double clicks. Moves the pointer briefly, then puts it back. \
+        description = "Click with the real mouse: a control by id/name, text found by OCR (text, or a t id from \
+                       read_text), or x,y in pixels of the window's latest screenshot. Supports right and double clicks. Moves the pointer briefly, then puts it back. \
                        Prefer press for buttons and menus; use click for canvases, custom-drawn apps and context menus."
     )]
     async fn click(&self, Parameters(a): Parameters<ClickArgs>) -> CallToolResult {
         let e = self.engine.clone();
-        let t = Target { id: a.id, name: a.name, control_type: a.control_type };
+        let t = Target { id: a.id, name: a.name, control_type: a.control_type, text: a.text };
         let point = a.x.zip(a.y);
         call(move || e.click(a.window, t, point, a.button, a.double)).await
     }
@@ -274,8 +296,8 @@ impl WinPilot {
     )]
     async fn drag(&self, Parameters(a): Parameters<DragArgs>) -> CallToolResult {
         let e = self.engine.clone();
-        let from = Target { id: a.from_id, name: a.from_name, control_type: None };
-        let to = Target { id: a.to_id, name: a.to_name, control_type: None };
+        let from = Target { id: a.from_id, name: a.from_name, control_type: None, text: None };
+        let to = Target { id: a.to_id, name: a.to_name, control_type: None, text: None };
         call(move || e.drag(a.window, from, a.from_x.zip(a.from_y), to, a.to_x.zip(a.to_y), a.to_window)).await
     }
 
@@ -298,7 +320,7 @@ impl WinPilot {
     )]
     async fn scroll(&self, Parameters(a): Parameters<ScrollArgs>) -> CallToolResult {
         let e = self.engine.clone();
-        let t = Target { id: a.id, name: a.name, control_type: None };
+        let t = Target { id: a.id, name: a.name, control_type: None, text: None };
         call(move || e.scroll(a.window, t, a.direction, a.amount.unwrap_or(3), a.to)).await
     }
 
@@ -339,7 +361,7 @@ impl WinPilot {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct Step {
     /// press, type_text, press_keys, click, drag, scroll, open_app, focus_window, close_window, clipboard, list_windows,
-    /// read_window, or wait.
+    /// read_window, read_text, or wait.
     tool: String,
     /// The same arguments that tool takes; for wait, {"ms": 500}.
     #[serde(default)]
@@ -421,8 +443,8 @@ impl ServerHandler for WinPilot {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "winpilot controls Windows apps. Typical flow: list_windows (or open_app), read_window, then press, \
-             type_text or press_keys using ids from the read; use run_steps to do several actions in one call. Prefer read_window and press; use screenshot and \
-             click with x,y only when the controls can't be read. Read the window again after it changes. \
+             type_text or press_keys using ids from the read; use run_steps to do several actions in one call. Prefer read_window and press. When the controls \
+             can't be read, read_text reads the window's text by OCR (click its t ids), or use screenshot and click with x,y. Read the window again after it changes. \
              If a result says the user stopped or declined, stop and ask the user.",
         )
     }

@@ -5,7 +5,7 @@ use crate::control::Control;
 use crate::uia::{self, Pressed};
 use crate::clipboard;
 use crate::win::{self, WindowInfo};
-use crate::{apps, background, capture, keys, input, log, marker, stop};
+use crate::{apps, background, capture, keys, input, log, marker, ocr, stop};
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -29,17 +29,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, Interface};
 
 /// Which control to act on: an `id` from the last `read_window` of that window, or a `name`
-/// (exact match preferred, then partial), optionally narrowed by control type.
+/// (exact match preferred, then partial), optionally narrowed by control type. For clicks also
+/// a `t` id from `read_text`, or `text` found on screen by OCR.
 #[derive(Debug, Clone, Default)]
 pub struct Target {
     pub id: Option<String>,
     pub name: Option<String>,
     pub control_type: Option<String>,
+    pub text: Option<String>,
 }
 
 impl Target {
     fn is_empty(&self) -> bool {
-        self.id.is_none() && self.name.is_none()
+        self.id.is_none() && self.name.is_none() && self.text.is_none()
+    }
+
+    /// Points at text read by OCR rather than a control.
+    fn is_ocr(&self) -> bool {
+        self.text.is_some() || self.id.as_deref().is_some_and(|id| id.trim().starts_with(['t', 'T']))
     }
 }
 
@@ -188,6 +195,12 @@ impl Engine {
         self.run(move |c| c.open_app(&name))
     }
 
+    /// The text on screen in a window, read by Windows' OCR, as phrases with ids like t3 for `click`.
+    /// For apps whose controls can't be read. Works on covered windows.
+    pub fn read_text(&self, window: String, max_items: Option<usize>) -> Result<String> {
+        self.run(move |c| c.read_text(&window, max_items))
+    }
+
     /// Asks a window to close, like clicking its X. The app may ask to save first.
     pub fn close_window(&self, window: String) -> Result<String> {
         self.run(move |c| c.close_window(&window))
@@ -241,6 +254,8 @@ pub struct Ctx {
     last_lines: Vec<String>,
     /// Per window: screen origin and scale of its last screenshot, to map click coordinates.
     shots: HashMap<isize, ((i32, i32), f64)>,
+    /// The last read_text: window and phrases, placed relative to the window's top-left corner.
+    texts: (isize, Vec<(String, RECT)>),
 }
 
 const MAX_WALK: usize = 5000;
@@ -353,7 +368,7 @@ impl Ctx {
         let walker = unsafe { auto.ControlViewWalker()? };
         let tree_request = uia::tree_request(&auto, false).ok();
         let onscreen_request = uia::tree_request(&auto, true).ok();
-        Ok(Self { auto, walker, tree_request, onscreen_request, config, control, unfocused: None, cache_hwnd: 0, cache: Vec::new(), last_lines: Vec::new(), shots: HashMap::new() })
+        Ok(Self { auto, walker, tree_request, onscreen_request, config, control, unfocused: None, cache_hwnd: 0, cache: Vec::new(), last_lines: Vec::new(), shots: HashMap::new(), texts: (0, Vec::new()) })
     }
 
     fn log(&self, action: &str, detail: serde_json::Value) {
@@ -556,7 +571,7 @@ impl Ctx {
         if w.minimized && !offscreen {
             out.push_str("(the window is minimized, so its content isn't on screen; call focus_window, then read it again)\n");
         } else if snap.items.is_empty() {
-            out.push_str("(no readable controls: the app may draw its own UI; try screenshot)\n");
+            out.push_str("(no readable controls: the app may draw its own UI; read_text reads its text by OCR, or try screenshot)\n");
         }
         for (i, (indent, text, _)) in snap.items.iter().enumerate() {
             let _ = writeln!(out, "{}e{} {text}", "  ".repeat(*indent), i + 1);
@@ -639,6 +654,9 @@ impl Ctx {
     }
 
     fn find_target(&mut self, w: &WindowInfo, t: &Target, typing: bool) -> Result<IUIAutomationElement> {
+        if t.is_ocr() {
+            bail!("t ids and text come from OCR (read_text) and work only with click; use an e id from read_window here");
+        }
         if let Some(id) = &t.id {
             let idx: usize = id
                 .trim()
@@ -1151,22 +1169,31 @@ impl Ctx {
         self.unfocused = None;
         let button = input::Button::parse(button)?;
         let w = self.window(spec)?;
-        let elem = if t.is_empty() { None } else { Some(self.find(&w, t)?) };
-        if elem.is_none() && point.is_none() {
-            bail!("give an id or name, or x and y from a screenshot");
+        let elem = if t.is_empty() || t.is_ocr() { None } else { Some(self.find(&w, t)?) };
+        if t.is_empty() && point.is_none() {
+            bail!("give an id or name, text, or x and y from a screenshot");
         }
         self.front(&w)?;
-        let (sx, sy) = self.point_for(&w, elem.as_ref(), point)?;
-        if root_at((sx, sy)) != w.hwnd {
-            bail!("another window covers that point; it wasn't clicked");
+        let ocr = if t.is_ocr() { Some(self.ocr_target(&w, t)?) } else { None };
+        let (sx, sy) = match &ocr {
+            Some((_, r)) => ((r.left + r.right) / 2, (r.top + r.bottom) / 2),
+            None => self.point_for(&w, elem.as_ref(), point)?,
+        };
+        let top = root_at((sx, sy));
+        if top != w.hwnd {
+            bail!("another window ({}) covers that point; it wasn't clicked", win::describe(top));
         }
-        let (label, name) = self.label_at(elem.as_ref(), (sx, sy));
+        let (label, name) = match &ocr {
+            Some((text, _)) => (format!("text \"{text}\""), text.clone()),
+            None => self.label_at(elem.as_ref(), (sx, sy)),
+        };
         if let Some(msg) = self.confirm_risky(&w, &label, &name, "click") {
             return Ok(msg);
         }
-        match elem.as_ref().and_then(|e| uia::node(e).ok()) {
-            Some(n) => self.mark(n.rect, marker::Shape::Box),
-            None => self.mark(marker::point(sx, sy), marker::Shape::Ring),
+        match (elem.as_ref().and_then(|e| uia::node(e).ok()), &ocr) {
+            (Some(n), _) => self.mark(n.rect, marker::Shape::Box),
+            (None, Some((_, r))) => self.mark(*r, marker::Shape::Box),
+            (None, None) => self.mark(marker::point(sx, sy), marker::Shape::Ring),
         }
         self.front(&w)?;
         self.wait_for_free_keys()?;
@@ -1415,6 +1442,89 @@ impl Ctx {
     }
 
     /// Screen point of a control, or of x,y in the window's latest screenshot. The window must be in front.
+    fn read_text(&mut self, spec: &str, max_items: Option<usize>) -> Result<String> {
+        let w = self.window(spec)?;
+        let max = max_items.unwrap_or(self.config.max_read_items).clamp(1, 5000);
+        let (phrases, language) = self.ocr(&w)?;
+        self.log("read_text", json!({ "window": w.summary(), "phrases": phrases.len() }));
+        let mut out = format!("window {}\ntext read by OCR ({language}); it can misread, so check before acting on it\n", w.summary());
+        if phrases.is_empty() {
+            out.push_str("(no text found; try screenshot)\n");
+        }
+        for (i, (text, _)) in phrases.iter().take(max).enumerate() {
+            let _ = writeln!(out, "t{} \"{}\"", i + 1, uia::clip(text, 200));
+        }
+        if phrases.len() > max {
+            let _ = writeln!(out, "… stopped at {max} phrases; pass a larger max_items to see more");
+        }
+        out.push_str("… click a phrase with its t id; t ids last until the next read_text of this window\n");
+        self.texts = (w.hwnd, phrases);
+        Ok(out)
+    }
+
+    /// OCR of the whole window: phrases placed relative to its top-left corner, and the language used.
+    fn ocr(&self, w: &WindowInfo) -> Result<(Vec<(String, RECT)>, String)> {
+        let (img, origin) = capture::grab(w.handle())?;
+        let (phrases, language) = ocr::recognize(&img, capture::monitor_dpi(w.handle()))?;
+        let f = capture::frame(w.handle());
+        let (dx, dy) = (origin.0 - f.left, origin.1 - f.top);
+        let placed = phrases
+            .into_iter()
+            .map(|p| (p.text, RECT { left: p.rect.0 + dx, top: p.rect.1 + dy, right: p.rect.2 + dx, bottom: p.rect.3 + dy }))
+            .collect();
+        Ok((placed, language))
+    }
+
+    /// The phrase a t id or `text` points at, with its screen rectangle.
+    fn ocr_target(&mut self, w: &WindowInfo, t: &Target) -> Result<(String, RECT)> {
+        let (text, r) = if let Some(want) = &t.text {
+            let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+            let want = norm(want);
+            if want.is_empty() {
+                bail!("give the text to click");
+            }
+            let (phrases, _) = self.ocr(w)?;
+            // Last, letters OCR often mixes up with digits count as the same: o/0, l/I/1.
+            let fold = |s: &str| s.chars().map(|c| match c { 'o' => '0', 'l' | 'i' | '|' => '1', c => c }).collect::<String>();
+            let tests: [&dyn Fn(&str) -> bool; 3] =
+                // Partial matches only for 3 or more letters: "0" would match "101".
+                [&|p| norm(p) == want, &|p| want.chars().count() >= 3 && norm(p).contains(&want), &|p| fold(&norm(p)) == fold(&want)];
+            let f = capture::frame(w.handle());
+            let (fw, fh) = ((f.right - f.left).max(1), (f.bottom - f.top).max(1));
+            // This search counts as a read_text, so the ids it mentions work.
+            self.texts = (w.hwnd, phrases.clone());
+            let mut pick = None;
+            for test in tests {
+                let hits: Vec<usize> = (0..phrases.len()).filter(|&i| test(&phrases[i].0)).collect();
+                match hits.as_slice() {
+                    [] => continue,
+                    [i] => pick = Some(phrases[*i].clone()),
+                    many => {
+                        let place = |r: &RECT| {
+                            let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+                            let v = if cy < fh / 3 { "top" } else if cy < fh * 2 / 3 { "middle" } else { "bottom" };
+                            let h = if cx < fw / 3 { "left" } else if cx < fw * 2 / 3 { "center" } else { "right" };
+                            format!("{v} {h}")
+                        };
+                        let list: Vec<String> = many.iter().take(8).map(|&i| format!("t{} \"{}\" ({})", i + 1, phrases[i].0, place(&phrases[i].1))).collect();
+                        bail!("OCR reads \"{want}\" in {} places in {}: {}; click the one you mean by its t id", many.len(), w.process, list.join(", "));
+                    }
+                }
+                break;
+            }
+            pick.ok_or_else(|| anyhow!("OCR found no text \"{want}\" in {}; read_text shows what it reads", w.process))?
+        } else {
+            let id = t.id.as_deref().unwrap_or("").trim();
+            let idx: usize = id[1..].parse().map_err(|_| anyhow!("bad id \"{id}\"; text ids look like t3"))?;
+            if self.texts.0 != w.hwnd {
+                bail!("t ids belong to the last read_text of this window; call read_text first");
+            }
+            self.texts.1.get(idx.wrapping_sub(1)).cloned().ok_or_else(|| anyhow!("no {id} in the last read_text"))?
+        };
+        let f = capture::frame(w.handle());
+        Ok((text, RECT { left: r.left + f.left, top: r.top + f.top, right: r.right + f.left, bottom: r.bottom + f.top }))
+    }
+
     fn point_for(&self, w: &WindowInfo, elem: Option<&IUIAutomationElement>, point: Option<(f64, f64)>) -> Result<(i32, i32)> {
         if let Some(e) = elem {
             bring_into_view(e);

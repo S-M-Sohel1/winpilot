@@ -21,7 +21,8 @@ desktop app (Phase 2) works with typed and spoken tasks.
 | `press` | Press a button, menu item, checkbox, tab, list item or link, by id or name; if it opens a dialog that waits for an answer, says which window opened |
 | `type_text` | Type into a window or a specific field, in the background where the app allows; or replace a field's value directly |
 | `press_keys` | Keys and shortcuts: `enter`, `ctrl+s`, `alt+f4`, `ctrl+a delete`, arrows, F-keys |
-| `click` | Real mouse click on a control or on x,y from a screenshot; right and double clicks |
+| `read_text` | The text shown in a window, read by Windows' built-in OCR, as phrases with ids like `t3`; for custom-drawn apps whose controls can't be read; works on covered windows |
+| `click` | Real mouse click on a control, on text found by OCR (`text`, or a `t` id), or on x,y from a screenshot; right and double clicks |
 | `drag` | Real mouse drag from a control or point to another, also into another window (move a calendar event, a file, a slider) |
 | `scroll` | Scroll a list, page or document by steps, or jump `to` top, bottom, a percentage, or a control (`view`); says when nothing moved |
 | `open_app` | Open an app by Start-menu name (`Calculator`, `Microsoft Edge`) or program (`notepad.exe`) |

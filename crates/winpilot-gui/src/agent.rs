@@ -15,6 +15,7 @@ const SYSTEM: &str = "You control a Windows PC for the user through tools. Work 
 1. Find the window with list_windows, or open the app with open_app.
 2. read_window to see its controls; each has an id like e12.
 3. Act with press, type_text or press_keys using those ids. Prefer press and read_window over screenshot and click.
+   If read_window lists no useful controls, read_text reads the window's text by OCR; click its t ids.
 4. After anything that changes the screen, read_window again before the next step.
 5. When you already know several actions in a row (e.g. type then press Enter), do them in one run_steps call.
 Rules:
