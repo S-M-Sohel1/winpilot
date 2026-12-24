@@ -25,6 +25,9 @@ pub struct Config {
     pub marker_ms: u64,
     /// Type without bringing the window to the front where the control allows it.
     pub background_typing: bool,
+    /// Chromium windows (Chrome, Edge, Electron apps) show no web page while covered. Bring such a
+    /// window up for a moment without the keyboard to read it, then put it back.
+    pub peek_covered: bool,
     /// Let winpilot see its own process's windows. Off normally, so an agent can't answer
     /// winpilot's own confirm popups. Tests turn it on; it can't be set from the config file.
     #[serde(skip)]
@@ -42,6 +45,7 @@ impl Default for Config {
             type_delay_ms: 15,
             marker_ms: 350,
             background_typing: true,
+            peek_covered: true,
             allow_own_windows: false,
         }
     }

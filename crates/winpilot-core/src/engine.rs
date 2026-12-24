@@ -540,30 +540,17 @@ impl Ctx {
         // and drops the page area entirely while the window is covered or minimized.
         let mut page_missing = None;
         if snap.docs.is_empty() && win::is_chromium(w.handle()) {
-            if w.minimized || !win::on_top_at_center(&w, capture::frame(w.handle())) {
-                page_missing = Some(
-                    "… this is a Chromium-based window (Chrome, Edge or an Electron app) that is covered or minimized, \
-                     and those don't expose their web page then; only the app's own controls are listed. Call \
-                     focus_window, then read_window again",
-                );
-            } else {
-                let until = std::time::Instant::now() + std::time::Duration::from_millis(WEB_WAKE_MS);
-                loop {
-                    if let Some((page, _)) = win::web_content(w.handle()) {
-                        let _ = unsafe { self.auto.ElementFromHandle(page) };
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(150));
+            match self.wake_page(&w, |c| Ok(Some(c.read_into_cache(&w, max, offscreen)?).filter(|s| !s.docs.is_empty())))? {
+                Ok(Some(s)) => snap = s,
+                Ok(None) => {
+                    // The last tries replaced the cache; read once more so ids match what's listed.
                     snap = self.read_into_cache(&w, max, offscreen)?;
-                    if !snap.docs.is_empty() || std::time::Instant::now() >= until {
-                        break;
-                    }
-                }
-                if snap.docs.is_empty() {
                     page_missing = Some(
                         "… the web page in this window isn't readable yet (only the app's own controls are listed); \
                          read again in a moment, or click inside the page first",
                     );
                 }
+                Err(why) => page_missing = Some(why),
             }
         }
         self.log("read_window", json!({ "window": w.summary(), "items": self.cache.len() }));
@@ -653,6 +640,45 @@ impl Ctx {
         self.find_target(w, t, false)
     }
 
+    /// Chromium (Chrome, Edge, Electron) builds a page's tree only once something asks for it, and
+    /// drops it while the window is covered or minimized. Wakes the page, bringing a covered window
+    /// up for a moment without the keyboard, and calls `f` until it returns something or time runs
+    /// out. Err holds why the page can't be woken.
+    fn wake_page<T>(
+        &mut self,
+        w: &WindowInfo,
+        mut f: impl FnMut(&mut Self) -> Result<Option<T>>,
+    ) -> Result<std::result::Result<Option<T>, &'static str>> {
+        if w.minimized {
+            return Ok(Err("… this is a Chromium-based window (Chrome, Edge or an Electron app) that is minimized, and \
+                           those don't expose their web page then; only the app's own controls are listed. Call \
+                           focus_window, then read_window again"));
+        }
+        let covered = !win::on_top_at_center(w, capture::frame(w.handle()));
+        if covered && !self.config.peek_covered {
+            return Ok(Err("… this is a Chromium-based window (Chrome, Edge or an Electron app) that is covered, and those \
+                           don't expose their web page then; only the app's own controls are listed. Call focus_window, \
+                           then read_window again (or set peek_covered = true)"));
+        }
+        let above = covered.then(|| win::peek(w.handle()));
+        let until = Instant::now() + Duration::from_millis(WEB_WAKE_MS);
+        let found = loop {
+            if let Some((page, _)) = win::web_content(w.handle()) {
+                let _ = unsafe { self.auto.ElementFromHandle(page) };
+            }
+            sleep(Duration::from_millis(150));
+            match f(self) {
+                Ok(Some(v)) => break Ok(Some(v)),
+                Ok(None) if Instant::now() < until => continue,
+                other => break other,
+            }
+        };
+        if let Some(above) = above {
+            win::unpeek(w.handle(), above);
+        }
+        Ok(Ok(found?))
+    }
+
     fn find_target(&mut self, w: &WindowInfo, t: &Target, typing: bool) -> Result<IUIAutomationElement> {
         if t.is_ocr() {
             bail!("t ids and text come from OCR (read_text) and work only with click; use an e id from read_window here");
@@ -675,9 +701,13 @@ impl Ctx {
             return Ok(e);
         }
         let root = self.root(w)?;
-        self.find_by_name(&root, t.name.as_deref().unwrap_or(""), t.control_type.as_deref(), typing).ok_or_else(|| {
-            anyhow!("no control named \"{}\" in {}; call read_window to see the controls", t.name.as_deref().unwrap_or(""), w.process)
-        })
+        let name = t.name.as_deref().unwrap_or("");
+        let mut found = self.find_by_name(&root, name, t.control_type.as_deref(), typing);
+        // A Chromium page may simply not be there yet, or hidden because the window is covered.
+        if found.is_none() && win::is_chromium(w.handle()) {
+            found = self.wake_page(w, |c| Ok(c.find_by_name(&root, name, t.control_type.as_deref(), typing)))?.ok().flatten();
+        }
+        found.ok_or_else(|| anyhow!("no control named \"{name}\" in {}; call read_window to see the controls", w.process))
     }
 
     fn wait_for(&mut self, spec: &str, cond: &WaitFor, timeout_ms: Option<u64>) -> Result<String> {
@@ -888,6 +918,7 @@ impl Ctx {
         self.mark(n.rect, marker::Shape::Box);
         self.check_not_stopped()?;
         let before: Vec<isize> = win::list(false).iter().filter(|o| o.pid == w.pid).map(|o| o.hwnd).collect();
+        let front = win::foreground_root();
         let own = unsafe { e.CurrentNativeWindowHandle() }.ok().filter(|h| !h.is_invalid() && win::is_push_button(*h));
         let result = match own {
             // A window message doesn't hold UI Automation for the app while a dialog from the click is open.
@@ -918,7 +949,10 @@ impl Ctx {
                     format!("pressed {label} in {}; it opened {}, which waits for an answer. Read that window next", w.process, list.join(" and "))
                 });
             }
-            Some(Pressed::Done(how)) => how.to_string(),
+            Some(Pressed::Done(how)) => {
+                win::keep_front(front, w.hwnd);
+                how.to_string()
+            }
             Some(Pressed::NeedsClick) => {
                 if !win::bring_to_front(w.handle()) {
                     bail!("{label} has no press action and the window couldn't be brought to the front for a click");
@@ -981,7 +1015,16 @@ impl Ctx {
                 self.mark(n.rect, marker::Shape::Box);
                 self.check_not_stopped()?;
             }
-            let typed = self.without_focus(|| background::type_text(e, &n, text, filled.as_deref())).unwrap_or(Ok(background::Typed::NotPossible))?;
+            // A covered Chromium page ignores values set from outside; bring it up for a moment.
+            let peeked = (self.config.peek_covered && win::is_chromium(w.handle()) && !win::on_top_at_center(&w, n.rect))
+                .then(|| win::peek(w.handle()));
+            let front = win::foreground_root();
+            let typed = self.without_focus(|| background::type_text(e, &n, text, filled.as_deref())).unwrap_or(Ok(background::Typed::NotPossible));
+            win::keep_front(front, w.hwnd);
+            if let Some(above) = peeked {
+                win::unpeek(w.handle(), above);
+            }
+            let typed = typed?;
             let now_filled = if let background::Typed::Yes(v) = &typed { v.clone() } else { None };
             if !matches!(typed, background::Typed::NotPossible) {
                 self.unfocused = Some(Unfocused { hwnd: w.hwnd, element: e.clone(), filled: now_filled });

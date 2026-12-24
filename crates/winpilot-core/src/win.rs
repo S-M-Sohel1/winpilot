@@ -14,10 +14,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, GWL_STYLE, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-    BringWindowToTop, EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
-    ShowWindow, WS_EX_TOOLWINDOW, WindowFromPoint,
+    BringWindowToTop, EnumChildWindows, EnumWindows, GA_ROOT, GW_HWNDPREV, GWL_EXSTYLE, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, SW_RESTORE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WS_EX_TOOLWINDOW, WindowFromPoint,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -271,6 +271,52 @@ pub fn web_content(top: HWND) -> Option<(HWND, RECT)> {
 }
 
 /// Restores and activates a window. Returns whether it ended up in front.
+/// Shows a covered window on top of the others without giving it the keyboard, and moves it one
+/// pixel and back so Chromium notices it's visible and draws its page. Typing in the front window
+/// isn't interrupted. Returns the window that was just above it, for [`unpeek`].
+pub fn peek(hwnd: HWND) -> HWND {
+    unsafe {
+        let above = GetWindow(hwnd, GW_HWNDPREV).unwrap_or_default();
+        let keep = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, keep);
+        let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, keep);
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_ok() {
+            let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            let _ = SetWindowPos(hwnd, None, r.left + 1, r.top, 0, 0, flags);
+            let _ = SetWindowPos(hwnd, None, r.left, r.top, 0, 0, flags);
+        }
+        above
+    }
+}
+
+/// Puts a window back under the one that was above it before [`peek`].
+pub fn unpeek(hwnd: HWND, above: HWND) {
+    if !above.is_invalid() {
+        unsafe {
+            let _ = SetWindowPos(hwnd, Some(above), 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// After acting on `target` in the background: if `target` takes the keyboard for itself (Chromium
+/// does on every accessibility action), gives it back to `prev`, the window the user was in, so
+/// their typing doesn't land in the other app. A new window the action opened, such as a dialog,
+/// keeps it.
+pub fn keep_front(prev: isize, target: isize) {
+    if prev == 0 || prev == target {
+        return;
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(400);
+    while std::time::Instant::now() < until {
+        if foreground_root() == target {
+            bring_to_front(HWND(prev as *mut c_void));
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 pub fn bring_to_front(hwnd: HWND) -> bool {
     unsafe {
         if IsIconic(hwnd).as_bool() {

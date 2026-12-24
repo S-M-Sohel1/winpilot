@@ -27,3 +27,8 @@ marker_ms = 350
 # Type without bringing the window to the front where the control allows it, so you can keep
 # working in another window. false always uses real key presses in the front window.
 background_typing = true
+
+# Chrome, Edge and Electron apps (VS Code, Slack, Teams...) show no web page to winpilot while
+# their window is covered. true brings such a window up for a moment, without taking the keyboard
+# from the window you're typing in, reads it, then puts it back. false asks the agent to focus it.
+peek_covered = true

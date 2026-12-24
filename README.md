@@ -43,6 +43,12 @@ classic Windows text boxes and for empty one-line fields in other apps and Chrom
 Everything else, including chat boxes and password fields, gets real key presses in the front window.
 `background_typing = false` turns it off.
 
+**Covered browser and Electron windows:** Chrome, Edge and Electron apps hide their web page from
+UI Automation while the window is covered. winpilot brings such a window up for a moment without
+taking the keyboard, reads it, and puts it back where it was. Chromium apps also grab the keyboard
+when something on their page is pressed; winpilot hands it straight back to the window you were in.
+`peek_covered = false` turns the peeking off.
+
 ## Safety
 
 - **Esc twice** (quickly, on your real keyboard) stops typing in progress and blocks actions for 5 seconds.
