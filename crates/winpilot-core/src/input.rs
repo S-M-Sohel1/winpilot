@@ -176,17 +176,54 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
     }
 }
 
+/// Where the user's pointer was before a [`PointerHold`] began, once a mouse action moved it.
+static HELD: std::sync::Mutex<Option<POINT>> = std::sync::Mutex::new(None);
+static HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// While alive, mouse actions leave the pointer where they end instead of putting it back after
+/// each one, so a menu that opens on hover (a colour palette, a flyout) stays open for the next
+/// click. Dropping it puts the pointer back where the user left it.
+pub struct PointerHold(());
+
+pub fn hold_pointer() -> PointerHold {
+    HOLDING.store(true, std::sync::atomic::Ordering::SeqCst);
+    PointerHold(())
+}
+
+impl Drop for PointerHold {
+    fn drop(&mut self) {
+        HOLDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(p) = HELD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = unsafe { SetCursorPos(p.x, p.y) };
+        }
+    }
+}
+
+/// The point to put the pointer back to after a mouse action, or None to leave it (no position
+/// known, or a [`PointerHold`] will put it back later).
+fn pointer_home() -> Option<POINT> {
+    let mut now = POINT::default();
+    let known = unsafe { GetCursorPos(&mut now) }.is_ok();
+    if HOLDING.load(std::sync::atomic::Ordering::SeqCst) {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() && known {
+            *held = Some(now);
+        }
+        return None;
+    }
+    known.then_some(now)
+}
+
 /// Moves the pointer to (x, y), runs `f`, then puts the pointer back where the user left it.
 fn at_point(x: i32, y: i32, f: impl FnOnce() -> Result<()>) -> Result<()> {
     unsafe {
-        let mut old = POINT::default();
-        let had_old = GetCursorPos(&mut old).is_ok();
+        let home = pointer_home();
         SetCursorPos(x, y)?;
         std::thread::sleep(std::time::Duration::from_millis(15));
         let r = f();
         std::thread::sleep(std::time::Duration::from_millis(30));
-        if had_old {
-            let _ = SetCursorPos(old.x, old.y);
+        if let Some(p) = home {
+            let _ = SetCursorPos(p.x, p.y);
         }
         r
     }
@@ -255,8 +292,7 @@ pub fn drag_path(points: &[(i32, i32)], drop: bool) -> Result<()> {
     use std::thread::sleep;
     use std::time::Duration;
     let Some(&first) = points.first() else { return Ok(()) };
-    let mut old = POINT::default();
-    let had_old = unsafe { GetCursorPos(&mut old) }.is_ok();
+    let home = pointer_home();
     let mut down = false;
     let r = (|| {
         send(&[move_to(first.0, first.1)])?;
@@ -296,8 +332,8 @@ pub fn drag_path(points: &[(i32, i32)], drop: bool) -> Result<()> {
         let _ = send(&[mouse(MOUSEEVENTF_LEFTUP, 0)]);
     }
     sleep(Duration::from_millis(60));
-    if had_old {
-        let _ = unsafe { SetCursorPos(old.x, old.y) };
+    if let Some(p) = home {
+        let _ = unsafe { SetCursorPos(p.x, p.y) };
     }
     r
 }

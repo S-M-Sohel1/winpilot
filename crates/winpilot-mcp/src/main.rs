@@ -440,7 +440,9 @@ impl WinPilot {
     #[tool(
         description = "Run several actions in one call, in order, to save round trips: e.g. open_app, wait, \
                        type_text, press_keys. Each step is {\"tool\": name, \"args\": {...}} with that tool's args; \
-                       wait takes {\"ms\": 500}. Stops at the first step that fails, is declined by the user, or \
+                       wait takes {\"ms\": 500}. Between steps the pointer stays where the last click left it, \
+                       so a menu or colour palette that opens on hover stays open for the next click (it goes back \
+                       at the end). Stops at the first step that fails, is declined by the user, or \
                        is stopped with Esc twice. A read_window step makes new ids, so put it last."
     )]
     async fn run_steps(&self, Parameters(a): Parameters<RunStepsArgs>) -> CallToolResult {

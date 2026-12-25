@@ -103,7 +103,8 @@ pub fn run_steps_schema() -> Value {
 }
 
 pub const RUN_STEPS_DESCRIPTION: &str = "Run several actions in one call, in order, to save round trips: e.g. open_app, \
-    wait, type_text, press_keys. Stops at the first step that fails, is declined by the user, or is stopped with \
+    wait, type_text, press_keys. Between steps the pointer stays where the last click left it, so a menu or palette \
+    that opens on hover stays open for the next click; it goes back at the end. Stops at the first step that fails, is declined by the user, or is stopped with \
     Esc twice; later steps don't run. Ids from the last read_window stay valid, but a read_window step makes new ids, \
     so put it last. Returns one line per step that ran.";
 
@@ -430,6 +431,8 @@ impl Engine {
         }
         let total = steps.len();
         let mut lines = Vec::with_capacity(total);
+        // Mouse steps leave the pointer where they end until the last step, so hover menus stay open.
+        let _hold = crate::input::hold_pointer();
         for (i, step) in steps.iter().enumerate() {
             let name = step["tool"].as_str().unwrap_or("");
             let empty = json!({});
