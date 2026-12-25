@@ -293,13 +293,25 @@ fn pause_exact(ms: f64) {
     }
 }
 
+/// Lets go of the left button when dropped while still holding it, also if drawing fails or
+/// panics halfway; a button left down would turn the user's next mouse move into a drag.
+struct LeftDown(bool);
+
+impl Drop for LeftDown {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = send(&[mouse(MOUSEEVENTF_LEFTUP, 0)]);
+        }
+    }
+}
+
 /// Draws one stroke with the left button along `points` (screen pixels), as fast as a browser or
-/// paint app reliably follows. Many sample the pointer about once per screen frame (~16 ms), so the
-/// pen moves in small, evenly timed steps, the whole movement spans at least a few frames (a
-/// quicker one is dropped or taken as a tap), and the press and release get time to register.
+/// paint app reliably follows: about a quick hand's speed (15 px every 7 ms). Many apps sample the
+/// pointer about once per screen frame (~16 ms), so the whole movement spans at least a few frames
+/// (a quicker one is dropped or taken as a tap), and the press and release get time to register.
 pub fn stroke(points: &[(i32, i32)]) -> Result<()> {
     const FRAME: f64 = 17.0;
-    const STEP_PX: f64 = 8.0;
+    const STEP_PX: f64 = 15.0;
     let Some(&first) = points.first() else { return Ok(()) };
     let mut path = Vec::new();
     for pair in points.windows(2) {
@@ -308,15 +320,15 @@ pub fn stroke(points: &[(i32, i32)]) -> Result<()> {
         let steps = ((len / STEP_PX).ceil() as i32).clamp(1, 500);
         path.extend((1..=steps).map(|k| (a.0 + (b.0 - a.0) * k / steps, a.1 + (b.1 - a.1) * k / steps)));
     }
-    // At least 3 frames of movement in all, at most 6 ms a step otherwise.
-    let step_ms = (3.0 * FRAME / path.len().max(1) as f64).max(6.0);
+    // About 2000 px/s, like a quick hand, but at least 3 frames of movement in all.
+    let step_ms = (3.0 * FRAME / path.len().max(1) as f64).max(7.0);
     let home = pointer_home();
-    let mut down = false;
+    let mut button = LeftDown(false);
     let r = (|| {
         send(&[move_to(first.0, first.1)])?;
         pause_exact(FRAME);
         send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
-        down = true;
+        button.0 = true;
         pause_exact(2.0 * FRAME);
         // Drawing apps start the line at the first move, so make that one tiny.
         if let Some(&next) = points.get(1) {
@@ -325,20 +337,24 @@ pub fn stroke(points: &[(i32, i32)]) -> Result<()> {
         }
         for (i, &(x, y)) in path.iter().enumerate() {
             send(&[move_to(x, y)])?;
-            // A sharp corner gets a frame of its own, or the app may cut it off.
-            let corner = path.get(i + 1).is_some_and(|&n| i > 0 && turn(path[i - 1], (x, y), n) > 45f64.to_radians());
-            pause_exact(if corner { FRAME } else { step_ms });
+            // The app sees about one position per frame, so where the path turns it gets up to a
+            // frame per 30 degrees: a corner or the bend of a curve isn't cut short. Straight
+            // stretches go at full speed.
+            let bend = match path.get(i + 1) {
+                Some(&n) if i > 0 => turn(path[i - 1], (x, y), n),
+                _ => 0.0,
+            };
+            pause_exact((FRAME * bend / 30f64.to_radians()).min(FRAME).max(step_ms));
         }
         pause_exact(2.0 * FRAME);
         send(&[mouse(MOUSEEVENTF_LEFTUP, 0)])?;
-        down = false;
+        button.0 = false;
         // Let the app finish the stroke before the next one starts.
         pause_exact(2.0 * FRAME);
         Ok(())
     })();
-    if down {
-        let _ = send(&[mouse(MOUSEEVENTF_LEFTUP, 0)]);
-    }
+    // Let go before the pointer moves back, or that would drag too.
+    std::mem::drop(button);
     if let Some(p) = home {
         let _ = unsafe { SetCursorPos(p.x, p.y) };
     }
@@ -364,12 +380,12 @@ pub fn drag_path(points: &[(i32, i32)], drop: bool) -> Result<()> {
     use std::time::Duration;
     let Some(&first) = points.first() else { return Ok(()) };
     let home = pointer_home();
-    let mut down = false;
+    let mut button = LeftDown(false);
     let r = (|| {
         send(&[move_to(first.0, first.1)])?;
         sleep(Duration::from_millis(40));
         send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
-        down = true;
+        button.0 = true;
         sleep(Duration::from_millis(if drop { 120 } else { 40 }));
         // Drawing apps start the line at the first move, so make that one tiny: a long first step
         // leaves a gap at the start of the stroke.
@@ -396,12 +412,11 @@ pub fn drag_path(points: &[(i32, i32)], drop: bool) -> Result<()> {
         }
         sleep(Duration::from_millis(50));
         send(&[mouse(MOUSEEVENTF_LEFTUP, 0)])?;
-        down = false;
+        button.0 = false;
         Ok(())
     })();
-    if down {
-        let _ = send(&[mouse(MOUSEEVENTF_LEFTUP, 0)]);
-    }
+    // Let go before the pointer moves back, or that would drag too.
+    std::mem::drop(button);
     sleep(Duration::from_millis(60));
     if let Some(p) = home {
         let _ = unsafe { SetCursorPos(p.x, p.y) };
