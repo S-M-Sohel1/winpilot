@@ -168,10 +168,14 @@ struct DragArgs {
 struct DrawArgs {
     /// Window to draw in: a handle like 0x1A2B, a process name, or title text.
     window: String,
-    /// The stroke as [[x, y], [x, y], ...] in pixels of this window's latest screenshot: at least 2,
-    /// at most 2000. For a curve, give points every few pixels; repeat the first point at the end to
-    /// close a shape.
-    points: Vec<[f64; 2]>,
+    /// One stroke as [[x, y], [x, y], ...] in pixels of this window's latest screenshot, at least 2
+    /// points. Repeat the first point at the end to close a shape.
+    points: Option<Vec<[f64; 2]>>,
+    /// Several strokes drawn in order, each either [[x, y], ...] or a shape: {"circle": [cx, cy, r]},
+    /// {"ellipse": [cx, cy, rx, ry]}, {"arc": [cx, cy, r, from, to]} (degrees, 0 = right, 90 = up), or
+    /// {"curve": [[x, y], ...]} (a smooth line through the points; add "closed": true to join the
+    /// ends). At most 200 strokes.
+    strokes: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -312,14 +316,20 @@ impl WinPilot {
     }
 
     #[tool(
-        description = "Draw one stroke with the real mouse: the left button is held down along the points in order, \
-                       e.g. a line, curve or shape on a canvas, or a signature. Points are pixels of the window's \
-                       latest screenshot. The app's own pen or brush decides how it looks. Moves the pointer, then \
-                       puts it back."
+        description = "Draw with the real mouse: each stroke holds the left button down along its points, e.g. \
+                       lines, curves and shapes on a canvas, or a signature. Points are pixels of the window's latest \
+                       screenshot. Give one stroke as points, or many in strokes (faster: one call), where a stroke \
+                       can also be a circle, ellipse, arc or smooth curve. The app's own pen or brush decides how it \
+                       looks. Moves the pointer, then puts it back."
     )]
     async fn draw(&self, Parameters(a): Parameters<DrawArgs>) -> CallToolResult {
         let e = self.engine.clone();
-        call(move || e.draw(a.window, a.points.iter().map(|p| (p[0], p[1])).collect())).await
+        let points = a.points.map(|p| serde_json::json!(p));
+        let strokes = match winpilot_core::tools::draw_strokes(points.as_ref(), a.strokes.as_deref()) {
+            Ok(s) => s,
+            Err(err) => return CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
+        };
+        call(move || e.draw(a.window, strokes)).await
     }
 
     #[tool(

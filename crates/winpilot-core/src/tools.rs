@@ -108,6 +108,32 @@ pub const RUN_STEPS_DESCRIPTION: &str = "Run several actions in one call, in ord
     Esc twice; later steps don't run. Ids from the last read_window stay valid, but a read_window step makes new ids, \
     so put it last. Returns one line per step that ran.";
 
+pub const DRAW_DESCRIPTION: &str = "Draw with the real mouse: each stroke holds the left button down along its \
+    points, e.g. lines, curves and shapes on a canvas, or a signature. Points are x,y pixels of the window's latest \
+    screenshot. Give one stroke as points, or many in strokes (faster: one call, one check), where a stroke can also \
+    be a shape: circle, ellipse, arc or a smooth curve through a few points. The app's own pen or brush decides how \
+    it looks.";
+
+pub const STROKES_DESCRIPTION: &str = "Strokes drawn in order, each either [[x, y], ...] or a shape: \
+    {\"circle\": [cx, cy, r]}, {\"ellipse\": [cx, cy, rx, ry]}, {\"arc\": [cx, cy, r, from, to]} (degrees, 0 = right, \
+    90 = up), or {\"curve\": [[x, y], ...]} (a smooth line through the points; add \"closed\": true to join the ends). \
+    At most 200 strokes.";
+
+/// The strokes of a draw call, from `points` (one stroke) and/or `strokes`.
+pub fn draw_strokes(points: Option<&Value>, strokes: Option<&[Value]>) -> Result<Vec<Vec<(f64, f64)>>> {
+    let mut out = Vec::new();
+    if let Some(p) = points.filter(|p| !p.is_null()) {
+        out.push(crate::shapes::expand(p)?);
+    }
+    for (i, s) in strokes.unwrap_or_default().iter().enumerate() {
+        out.push(crate::shapes::expand(s).map_err(|e| anyhow!("stroke {}: {e}", i + 1))?);
+    }
+    if out.is_empty() {
+        return Err(anyhow!("give points ([[x, y], ...]) or strokes"));
+    }
+    Ok(out)
+}
+
 pub fn definitions() -> Vec<ToolDef> {
     vec![
         ToolDef {
@@ -203,22 +229,23 @@ pub fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "draw",
-            description: "Draw one stroke with the real mouse: the left button is held down along the points in order, \
-                          e.g. to draw a line, curve or shape on a canvas or sign a signature box. Points are x,y \
-                          pixels of the window's latest screenshot; for a curve, give points every few pixels along \
-                          it; repeat the first point at the end to close a shape. The app's own tool (pen, brush) \
-                          decides what it looks like.",
+            description: DRAW_DESCRIPTION,
             parameters: object(
                 json!({
                     "window": window(),
                     "points": {
                         "type": "array",
-                        "description": "[[x, y], [x, y], ...]: at least 2, at most 2000.",
+                        "description": "One stroke: [[x, y], [x, y], ...], at least 2 points.",
                         "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+                    },
+                    "strokes": {
+                        "type": "array",
+                        "description": STROKES_DESCRIPTION,
+                        "items": {}
                     }
                 }),
                 json!({}),
-                &["window", "points"],
+                &["window"],
             ),
         },
         ToolDef {
@@ -360,17 +387,8 @@ impl Engine {
                 self.drag(w, t("from"), pt("from"), t("to"), pt("to"), opt_s(args, "to_window"))
             })),
             "draw" => text(s(args, "window").and_then(|w| {
-                let points = args
-                    .get("points")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| anyhow!("missing points: [[x, y], [x, y], ...]"))?
-                    .iter()
-                    .map(|p| match p.as_array().map(|a| a.iter().map(Value::as_f64).collect::<Vec<_>>()).as_deref() {
-                        Some([Some(x), Some(y)]) => Ok((*x, *y)),
-                        _ => Err(anyhow!("each point must be [x, y] with two numbers")),
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                self.draw(w, points)
+                let strokes = draw_strokes(args.get("points"), args.get("strokes").and_then(Value::as_array).map(Vec::as_slice))?;
+                self.draw(w, strokes)
             })),
             "clipboard" => text(s(args, "action").and_then(|a| {
                 let files = args

@@ -11,6 +11,7 @@ pub mod config;
 mod control;
 mod engine;
 mod input;
+pub mod shapes;
 mod keys;
 mod log;
 mod marker;

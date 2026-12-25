@@ -285,6 +285,77 @@ pub fn drag(from: (i32, i32), to: (i32, i32)) -> Result<()> {
     drag_path(&[from, to], true)
 }
 
+/// Waits precisely for a few milliseconds; plain sleeps round up to the system timer (often 15 ms).
+fn pause_exact(ms: f64) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(ms / 1000.0);
+    while std::time::Instant::now() < until {
+        std::thread::yield_now();
+    }
+}
+
+/// Draws one stroke with the left button along `points` (screen pixels), as fast as a browser or
+/// paint app reliably follows. Many sample the pointer about once per screen frame (~16 ms), so the
+/// pen moves in small, evenly timed steps, the whole movement spans at least a few frames (a
+/// quicker one is dropped or taken as a tap), and the press and release get time to register.
+pub fn stroke(points: &[(i32, i32)]) -> Result<()> {
+    const FRAME: f64 = 17.0;
+    const STEP_PX: f64 = 8.0;
+    let Some(&first) = points.first() else { return Ok(()) };
+    let mut path = Vec::new();
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let len = f64::from((b.0 - a.0).pow(2) + (b.1 - a.1).pow(2)).sqrt();
+        let steps = ((len / STEP_PX).ceil() as i32).clamp(1, 500);
+        path.extend((1..=steps).map(|k| (a.0 + (b.0 - a.0) * k / steps, a.1 + (b.1 - a.1) * k / steps)));
+    }
+    // At least 3 frames of movement in all, at most 6 ms a step otherwise.
+    let step_ms = (3.0 * FRAME / path.len().max(1) as f64).max(6.0);
+    let home = pointer_home();
+    let mut down = false;
+    let r = (|| {
+        send(&[move_to(first.0, first.1)])?;
+        pause_exact(FRAME);
+        send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
+        down = true;
+        pause_exact(2.0 * FRAME);
+        // Drawing apps start the line at the first move, so make that one tiny.
+        if let Some(&next) = points.get(1) {
+            send(&[move_to(first.0 + (next.0 - first.0).signum(), first.1 + (next.1 - first.1).signum())])?;
+            pause_exact(step_ms);
+        }
+        for (i, &(x, y)) in path.iter().enumerate() {
+            send(&[move_to(x, y)])?;
+            // A sharp corner gets a frame of its own, or the app may cut it off.
+            let corner = path.get(i + 1).is_some_and(|&n| i > 0 && turn(path[i - 1], (x, y), n) > 45f64.to_radians());
+            pause_exact(if corner { FRAME } else { step_ms });
+        }
+        pause_exact(2.0 * FRAME);
+        send(&[mouse(MOUSEEVENTF_LEFTUP, 0)])?;
+        down = false;
+        // Let the app finish the stroke before the next one starts.
+        pause_exact(2.0 * FRAME);
+        Ok(())
+    })();
+    if down {
+        let _ = send(&[mouse(MOUSEEVENTF_LEFTUP, 0)]);
+    }
+    if let Some(p) = home {
+        let _ = unsafe { SetCursorPos(p.x, p.y) };
+    }
+    r
+}
+
+/// How sharply a path turns at `b`, in radians (0 = straight on).
+fn turn(a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> f64 {
+    let (ux, uy) = (f64::from(b.0 - a.0), f64::from(b.1 - a.1));
+    let (vx, vy) = (f64::from(c.0 - b.0), f64::from(c.1 - b.1));
+    let (lu, lv) = ((ux * ux + uy * uy).sqrt(), (vx * vx + vy * vy).sqrt());
+    if lu < 0.5 || lv < 0.5 {
+        return 0.0;
+    }
+    ((ux * vx + uy * vy) / (lu * lv)).clamp(-1.0, 1.0).acos()
+}
+
 /// Holds the left button down along `points` (screen pixels) in small steps, as one stroke, then
 /// puts the pointer back. `drop` waits like a person dropping something on a target; without it
 /// the stroke is drawn at an even pace, as for a pen on a canvas.

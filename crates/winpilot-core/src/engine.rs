@@ -223,10 +223,10 @@ impl Engine {
         self.run(move |c| c.drag(&window, &from, from_point, &to, to_point, to_window.as_deref()))
     }
 
-    /// Holds the mouse button down along screenshot points as one stroke, e.g. to draw a line,
-    /// curve or shape on a canvas.
-    pub fn draw(&self, window: String, points: Vec<(f64, f64)>) -> Result<String> {
-        self.run(move |c| c.draw(&window, &points))
+    /// Draws strokes with the real mouse, each one along screenshot points with the button held
+    /// down, e.g. lines, curves and shapes on a canvas.
+    pub fn draw(&self, window: String, strokes: Vec<Vec<(f64, f64)>>) -> Result<String> {
+        self.run(move |c| c.draw(&window, &strokes))
     }
 }
 
@@ -1697,45 +1697,63 @@ impl Ctx {
         })
     }
 
-    fn draw(&mut self, spec: &str, points: &[(f64, f64)]) -> Result<String> {
+    fn draw(&mut self, spec: &str, strokes: &[Vec<(f64, f64)>]) -> Result<String> {
         self.check_not_stopped()?;
         self.unfocused = None;
-        if points.len() < 2 {
-            bail!("give at least 2 points, as [[x, y], [x, y], ...] in pixels of the window's latest screenshot");
+        if strokes.is_empty() || strokes.iter().any(|s| s.len() < 2) {
+            bail!("each stroke needs at least 2 points, as [[x, y], [x, y], ...] in pixels of the window's latest screenshot");
         }
-        if points.len() > 2000 {
-            bail!("at most 2000 points in one stroke; split it into several draw calls");
+        if strokes.len() > 200 {
+            bail!("at most 200 strokes in one draw call");
+        }
+        let total: usize = strokes.iter().map(Vec::len).sum();
+        if total > 20_000 {
+            bail!("{total} points in one draw call; at most 20000");
         }
         let w = self.window(spec)?;
         self.front(&w)?;
-        let pts = points.iter().map(|p| self.point_for(&w, None, Some(*p))).collect::<Result<Vec<_>>>()?;
-        if let Some(i) = pts.iter().position(|p| root_at(*p) != w.hwnd) {
-            let (x, y) = points[i];
-            bail!("another window covers the point {x},{y}; nothing was drawn");
+        let mut mapped = Vec::with_capacity(strokes.len());
+        for s in strokes {
+            let pts = s.iter().map(|p| self.point_for(&w, None, Some(*p))).collect::<Result<Vec<_>>>()?;
+            if let Some(i) = pts.iter().position(|p| root_at(*p) != w.hwnd) {
+                let (x, y) = s[i];
+                bail!("another window covers the point {x},{y}; nothing was drawn");
+            }
+            mapped.push(pts);
         }
-        let (label, name) = self.label_at(None, pts[0]);
+        let (label, name) = self.label_at(None, mapped[0][0]);
         if let Some(msg) = self.confirm_risky(&w, &label, &name, "draw on") {
             return Ok(msg);
         }
-        self.mark(marker::point(pts[0].0, pts[0].1), marker::Shape::Ring);
-        self.front(&w)?;
-        self.wait_for_free_keys()?;
-        if win::foreground_root() != w.hwnd {
-            bail!("focus moved to another window, so nothing was drawn");
+        self.mark(marker::point(mapped[0][0].0, mapped[0][0].1), marker::Shape::Ring);
+        // The pointer goes back once, after the last stroke.
+        let _hold = input::hold_pointer();
+        for (i, pts) in mapped.iter().enumerate() {
+            self.check_not_stopped()?;
+            if i == 0 {
+                self.front(&w)?;
+            }
+            self.wait_for_free_keys()?;
+            if win::foreground_root() != w.hwnd {
+                bail!("focus moved to another window, so only {i} of {} strokes were drawn", mapped.len());
+            }
+            input::stroke(pts)?;
         }
-        input::drag_path(&pts, false)?;
-        self.log("draw", json!({ "window": w.summary(), "on": label, "points": points.len() }));
-        let ((x0, y0), (x1, y1)) = (points[0], points[points.len() - 1]);
+        self.log("draw", json!({ "window": w.summary(), "on": label, "strokes": strokes.len(), "points": total }));
         let n = |v: f64| (v * 10.0).round() / 10.0;
-        Ok(format!(
-            "drew one stroke through {} points, from {},{} to {},{}, on {label} in {}",
-            points.len(),
-            n(x0),
-            n(y0),
-            n(x1),
-            n(y1),
-            w.process
-        ))
+        if let [one] = strokes {
+            let ((x0, y0), (x1, y1)) = (one[0], one[one.len() - 1]);
+            return Ok(format!(
+                "drew one stroke through {} points, from {},{} to {},{}, on {label} in {}",
+                one.len(),
+                n(x0),
+                n(y0),
+                n(x1),
+                n(y1),
+                w.process
+            ));
+        }
+        Ok(format!("drew {} strokes ({total} points) on {label} in {}", strokes.len(), w.process))
     }
 
     fn clipboard(&mut self, action: &str, text: Option<&str>, files: &[String], image: Option<&str>) -> Result<String> {
