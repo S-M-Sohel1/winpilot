@@ -259,7 +259,8 @@ pub struct Ctx {
     /// `wait_for` changes.
     last_lines: Vec<String>,
     /// Per window: screen origin and scale of its last screenshot, to map click coordinates.
-    shots: HashMap<isize, ((i32, i32), f64)>,
+    /// Per window, its latest screenshot. Points given by x,y are pixels of that picture.
+    shots: HashMap<isize, Shot>,
     /// The last read_text: window and phrases, placed relative to the window's top-left corner.
     texts: (isize, Vec<(String, RECT)>),
 }
@@ -331,6 +332,16 @@ struct Snapshot {
     scrollers: Vec<(Option<usize>, f64)>,
     /// Off-screen controls were left out by the app, so `offscreen` couldn't count them.
     filtered: bool,
+}
+
+/// Where a window's latest screenshot sits.
+#[derive(Clone, Copy)]
+struct Shot {
+    /// The picture's top-left relative to the window frame.
+    offset: (i32, i32),
+    scale: f64,
+    /// The frame's size when it was taken.
+    size: (i32, i32),
 }
 
 /// Lines in `new` but not `old`, and in `old` but not `new`, counting repeats.
@@ -1600,8 +1611,18 @@ impl Ctx {
         }
         let (x, y) = point.ok_or_else(|| anyhow!("give an id or name, or x and y from a screenshot"))?;
         let f = capture::frame(w.handle());
-        let (origin, scale) = self.shots.get(&w.hwnd).copied().unwrap_or(((f.left, f.top), 1.0));
-        let p = (origin.0 + (x / scale).round() as i32, origin.1 + (y / scale).round() as i32);
+        // Without a screenshot from this session, the scale of x,y isn't known, and guessing it has
+        // sent clicks to the wrong place (such as a browser's Back button).
+        let Some(&Shot { offset: off, scale, size }) = self.shots.get(&w.hwnd) else {
+            bail!("x,y are pixels of this window's latest screenshot, and there is none yet in this session (winpilot \
+                   may have restarted); take a screenshot of {} first. Nothing was done", w.process);
+        };
+        if size != (f.right - f.left, f.bottom - f.top) {
+            bail!("{} changed size since its latest screenshot, so x,y would land in the wrong place; take a new \
+                   screenshot first. Nothing was done", w.process);
+        }
+        // Follows the window if it only moved.
+        let p = (f.left + off.0 + (x / scale).round() as i32, f.top + off.1 + (y / scale).round() as i32);
         if p.0 < f.left || p.0 >= f.right || p.1 < f.top || p.1 >= f.bottom {
             bail!("({x}, {y}) is outside {}; use coordinates from its latest screenshot", w.process);
         }
@@ -1787,7 +1808,9 @@ impl Ctx {
             None => None,
         };
         let shot = capture::encode(&img, origin, max_side.unwrap_or(1280).clamp(200, 2560), 70)?;
-        self.shots.insert(w.hwnd, (shot.origin, shot.scale));
+        let f = capture::frame(w.handle());
+        let s = Shot { offset: (shot.origin.0 - f.left, shot.origin.1 - f.top), scale: shot.scale, size: (f.right - f.left, f.bottom - f.top) };
+        self.shots.insert(w.hwnd, s);
         self.log("screenshot", json!({ "window": w.summary(), "w": shot.width, "h": shot.height, "saved": saved }));
         let mut text = format!(
             "{} screenshot {}x{} px. To click something in it, call click with this window and x,y in these image pixels.",
