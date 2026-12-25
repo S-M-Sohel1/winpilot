@@ -165,6 +165,16 @@ struct DragArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DrawArgs {
+    /// Window to draw in: a handle like 0x1A2B, a process name, or title text.
+    window: String,
+    /// The stroke as [[x, y], [x, y], ...] in pixels of this window's latest screenshot: at least 2,
+    /// at most 2000. For a curve, give points every few pixels; repeat the first point at the end to
+    /// close a shape.
+    points: Vec<[f64; 2]>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ClipboardArgs {
     /// "read" or "write".
     action: String,
@@ -302,6 +312,17 @@ impl WinPilot {
     }
 
     #[tool(
+        description = "Draw one stroke with the real mouse: the left button is held down along the points in order, \
+                       e.g. a line, curve or shape on a canvas, or a signature. Points are pixels of the window's \
+                       latest screenshot. The app's own pen or brush decides how it looks. Moves the pointer, then \
+                       puts it back."
+    )]
+    async fn draw(&self, Parameters(a): Parameters<DrawArgs>) -> CallToolResult {
+        let e = self.engine.clone();
+        call(move || e.draw(a.window, a.points.iter().map(|p| (p[0], p[1])).collect())).await
+    }
+
+    #[tool(
         description = "Read the clipboard (its text, a picture's size, or the copied files), or write to it: text, \
                        files (pasting then attaches or copies them, e.g. into a chat or email) or a picture from a \
                        .png/.jpg file. Paste with press_keys ctrl+v. Writing replaces what the user had copied. \
@@ -360,7 +381,7 @@ impl WinPilot {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct Step {
-    /// press, type_text, press_keys, click, drag, scroll, open_app, focus_window, close_window, clipboard, list_windows,
+    /// press, type_text, press_keys, click, drag, draw, scroll, open_app, focus_window, close_window, clipboard, list_windows,
     /// read_window, read_text, or wait.
     tool: String,
     /// The same arguments that tool takes; for wait, {"ms": 500}.

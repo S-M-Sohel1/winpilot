@@ -222,6 +222,12 @@ impl Engine {
     pub fn drag(&self, window: String, from: Target, from_point: Option<(f64, f64)>, to: Target, to_point: Option<(f64, f64)>, to_window: Option<String>) -> Result<String> {
         self.run(move |c| c.drag(&window, &from, from_point, &to, to_point, to_window.as_deref()))
     }
+
+    /// Holds the mouse button down along screenshot points as one stroke, e.g. to draw a line,
+    /// curve or shape on a canvas.
+    pub fn draw(&self, window: String, points: Vec<(f64, f64)>) -> Result<String> {
+        self.run(move |c| c.draw(&window, &points))
+    }
 }
 
 /// A window screenshot ready to hand to a model.
@@ -1148,7 +1154,12 @@ impl Ctx {
         let w = self.window(spec)?;
         let ok = win::bring_to_front(w.handle());
         self.log("focus", json!({ "window": w.summary(), "ok": ok }));
-        if ok { Ok(format!("{} is in front", w.summary())) } else { bail!("Windows refused to bring {} to the front", w.process) }
+        if !ok {
+            bail!("Windows refused to bring {} to the front", w.process);
+        }
+        // A minimized window plays a restore animation; until it ends, screenshots come back black.
+        let now = win::settle(w.handle()).unwrap_or(w);
+        Ok(format!("{} is in front", now.summary()))
     }
 
     /// Asks the user before an action on a risky-named target. Ok(None) = go ahead.
@@ -1637,8 +1648,15 @@ impl Ctx {
         if root_at(b) != w2.hwnd {
             bail!("another window covers the drop point; move the windows so both points show. Nothing was dragged");
         }
-        let (from_label, from_name) = self.label_at(src.as_ref(), a);
-        let (to_label, _) = self.label_at(dst.as_ref(), b);
+        let (mut from_label, from_name) = self.label_at(src.as_ref(), a);
+        let (mut to_label, _) = self.label_at(dst.as_ref(), b);
+        // Unnamed things such as a canvas say nothing by type alone; say where instead.
+        if let (None, Some((x, y))) = (&src, from_pt) {
+            from_label = format!("from {x},{y} ({from_label})");
+        }
+        if let (None, Some((x, y))) = (&dst, to_pt) {
+            to_label = format!("{x},{y}");
+        }
         if let Some(msg) = self.confirm_risky(&w, &from_label, &from_name, "drag") {
             return Ok(msg);
         }
@@ -1656,6 +1674,47 @@ impl Ctx {
         } else {
             format!("dragged {from_label} to {to_label} in {}", w.process)
         })
+    }
+
+    fn draw(&mut self, spec: &str, points: &[(f64, f64)]) -> Result<String> {
+        self.check_not_stopped()?;
+        self.unfocused = None;
+        if points.len() < 2 {
+            bail!("give at least 2 points, as [[x, y], [x, y], ...] in pixels of the window's latest screenshot");
+        }
+        if points.len() > 2000 {
+            bail!("at most 2000 points in one stroke; split it into several draw calls");
+        }
+        let w = self.window(spec)?;
+        self.front(&w)?;
+        let pts = points.iter().map(|p| self.point_for(&w, None, Some(*p))).collect::<Result<Vec<_>>>()?;
+        if let Some(i) = pts.iter().position(|p| root_at(*p) != w.hwnd) {
+            let (x, y) = points[i];
+            bail!("another window covers the point {x},{y}; nothing was drawn");
+        }
+        let (label, name) = self.label_at(None, pts[0]);
+        if let Some(msg) = self.confirm_risky(&w, &label, &name, "draw on") {
+            return Ok(msg);
+        }
+        self.mark(marker::point(pts[0].0, pts[0].1), marker::Shape::Ring);
+        self.front(&w)?;
+        self.wait_for_free_keys()?;
+        if win::foreground_root() != w.hwnd {
+            bail!("focus moved to another window, so nothing was drawn");
+        }
+        input::drag_path(&pts, false)?;
+        self.log("draw", json!({ "window": w.summary(), "on": label, "points": points.len() }));
+        let ((x0, y0), (x1, y1)) = (points[0], points[points.len() - 1]);
+        let n = |v: f64| (v * 10.0).round() / 10.0;
+        Ok(format!(
+            "drew one stroke through {} points, from {},{} to {},{}, on {label} in {}",
+            points.len(),
+            n(x0),
+            n(y0),
+            n(x1),
+            n(y1),
+            w.process
+        ))
     }
 
     fn clipboard(&mut self, action: &str, text: Option<&str>, files: &[String], image: Option<&str>) -> Result<String> {

@@ -47,8 +47,8 @@ pub const MAX_STEPS: usize = 25;
 const MAX_WAIT_MS: u64 = 10_000;
 /// Tools a step may use: actions and reads, not screenshots or nested runs.
 const STEP_TOOLS: &[&str] = &[
-    "list_windows", "read_window", "read_text", "press", "type_text", "press_keys", "click", "drag", "scroll", "open_app",
-    "close_window", "focus_window", "clipboard", "wait", "wait_for",
+    "list_windows", "read_window", "read_text", "press", "type_text", "press_keys", "click", "drag", "draw", "scroll",
+    "open_app", "close_window", "focus_window", "clipboard", "wait", "wait_for",
 ];
 
 pub const WAIT_FOR_DESCRIPTION: &str = "Wait until something happens in a window instead of reading it again and again. \
@@ -86,7 +86,7 @@ pub fn run_steps_schema() -> Value {
                 "type": "array",
                 "maxItems": MAX_STEPS,
                 "description": "Actions to run in order. Each is {\"tool\": name, \"args\": {...}} with the same args as that tool. \
-                                Tools: press, type_text, press_keys, click, drag, scroll, open_app, focus_window, close_window, clipboard, \
+                                Tools: press, type_text, press_keys, click, drag, draw, scroll, open_app, focus_window, close_window, clipboard, \
                                 list_windows, read_window, read_text, and wait ({\"ms\": 500}).",
                 "items": {
                     "type": "object",
@@ -198,6 +198,26 @@ pub fn definitions() -> Vec<ToolDef> {
                 }),
                 json!({}),
                 &["window"],
+            ),
+        },
+        ToolDef {
+            name: "draw",
+            description: "Draw one stroke with the real mouse: the left button is held down along the points in order, \
+                          e.g. to draw a line, curve or shape on a canvas or sign a signature box. Points are x,y \
+                          pixels of the window's latest screenshot; for a curve, give points every few pixels along \
+                          it; repeat the first point at the end to close a shape. The app's own tool (pen, brush) \
+                          decides what it looks like.",
+            parameters: object(
+                json!({
+                    "window": window(),
+                    "points": {
+                        "type": "array",
+                        "description": "[[x, y], [x, y], ...]: at least 2, at most 2000.",
+                        "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+                    }
+                }),
+                json!({}),
+                &["window", "points"],
             ),
         },
         ToolDef {
@@ -338,6 +358,19 @@ impl Engine {
                 };
                 self.drag(w, t("from"), pt("from"), t("to"), pt("to"), opt_s(args, "to_window"))
             })),
+            "draw" => text(s(args, "window").and_then(|w| {
+                let points = args
+                    .get("points")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| anyhow!("missing points: [[x, y], [x, y], ...]"))?
+                    .iter()
+                    .map(|p| match p.as_array().map(|a| a.iter().map(Value::as_f64).collect::<Vec<_>>()).as_deref() {
+                        Some([Some(x), Some(y)]) => Ok((*x, *y)),
+                        _ => Err(anyhow!("each point must be [x, y] with two numbers")),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                self.draw(w, points)
+            })),
             "clipboard" => text(s(args, "action").and_then(|a| {
                 let files = args
                     .get("files")
@@ -443,7 +476,7 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), defs.len());
-        assert_eq!(defs.len(), 16);
+        assert_eq!(defs.len(), 17);
         for d in &defs {
             assert_eq!(d.parameters["type"], "object", "{}", d.name);
             for r in d.parameters["required"].as_array().unwrap() {

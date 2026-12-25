@@ -324,6 +324,23 @@ pub fn keep_front(prev: isize, target: isize) {
     }
 }
 
+/// Waits (up to about a second) for a window to stop moving, such as after a restore animation,
+/// and returns its current state.
+pub fn settle(hwnd: HWND) -> Option<WindowInfo> {
+    let mut last = None;
+    for _ in 0..20 {
+        let now = info(hwnd)?;
+        if !now.minimized && last.as_ref().is_some_and(|l: &WindowInfo| l.rect == now.rect) {
+            // DWM shows the window a frame or two after it lands.
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            return Some(now);
+        }
+        last = Some(now);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    last
+}
+
 pub fn bring_to_front(hwnd: HWND) -> bool {
     unsafe {
         if IsIconic(hwnd).as_bool() {

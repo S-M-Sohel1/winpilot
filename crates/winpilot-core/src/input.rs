@@ -242,30 +242,51 @@ fn move_to(x: i32, y: i32) -> INPUT {
     i
 }
 
-/// Drags with the left button from one screen point to another in small steps, so apps see a real
-/// drag, then puts the pointer back where the user left it.
+/// Drags with the left button from one screen point to another, so apps see a real drag, then
+/// puts the pointer back where the user left it.
 pub fn drag(from: (i32, i32), to: (i32, i32)) -> Result<()> {
+    drag_path(&[from, to], true)
+}
+
+/// Holds the left button down along `points` (screen pixels) in small steps, as one stroke, then
+/// puts the pointer back. `drop` waits like a person dropping something on a target; without it
+/// the stroke is drawn at an even pace, as for a pen on a canvas.
+pub fn drag_path(points: &[(i32, i32)], drop: bool) -> Result<()> {
     use std::thread::sleep;
     use std::time::Duration;
+    let Some(&first) = points.first() else { return Ok(()) };
     let mut old = POINT::default();
     let had_old = unsafe { GetCursorPos(&mut old) }.is_ok();
     let mut down = false;
     let r = (|| {
-        send(&[move_to(from.0, from.1)])?;
+        send(&[move_to(first.0, first.1)])?;
         sleep(Duration::from_millis(40));
         send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
         down = true;
-        sleep(Duration::from_millis(120));
-        const STEPS: i32 = 24;
-        for i in 1..=STEPS {
-            let x = from.0 + (to.0 - from.0) * i / STEPS;
-            let y = from.1 + (to.1 - from.1) * i / STEPS;
-            send(&[move_to(x, y)])?;
+        sleep(Duration::from_millis(if drop { 120 } else { 40 }));
+        // Drawing apps start the line at the first move, so make that one tiny: a long first step
+        // leaves a gap at the start of the stroke.
+        if let Some(&next) = points.get(1) {
+            let (dx, dy) = ((next.0 - first.0).signum(), (next.1 - first.1).signum());
+            send(&[move_to(first.0 + dx, first.1 + dy)])?;
             sleep(Duration::from_millis(15));
         }
-        // Let the drop target notice the pointer before letting go.
-        sleep(Duration::from_millis(200));
-        send(&[move_to(to.0, to.1)])?;
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let len = f64::from((b.0 - a.0).pow(2) + (b.1 - a.1).pow(2)).sqrt();
+            // At most 8 px a step, so curves through close points stay smooth.
+            let steps = ((len / 8.0).ceil() as i32).clamp(1, 400);
+            for i in 1..=steps {
+                send(&[move_to(a.0 + (b.0 - a.0) * i / steps, a.1 + (b.1 - a.1) * i / steps)])?;
+                sleep(Duration::from_millis(if drop { 12 } else { 6 }))
+            }
+        }
+        let last = points[points.len() - 1];
+        if drop {
+            // Let the drop target notice the pointer before letting go.
+            sleep(Duration::from_millis(200));
+            send(&[move_to(last.0, last.1)])?;
+        }
         sleep(Duration::from_millis(50));
         send(&[mouse(MOUSEEVENTF_LEFTUP, 0)])?;
         down = false;
