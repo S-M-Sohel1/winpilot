@@ -14,7 +14,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_CLICK, GWL_STYLE, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
-    BringWindowToTop, EnumChildWindows, EnumWindows, GA_ROOT, GW_HWNDPREV, GWL_EXSTYLE, GetAncestor, GetClassNameW,
+    BringWindowToTop, EnumChildWindows, EnumWindows, GA_ROOT, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
     GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, SW_RESTORE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WS_EX_TOOLWINDOW, WindowFromPoint,
@@ -29,6 +29,8 @@ pub struct WindowInfo {
     pub pid: u32,
     pub minimized: bool,
     pub rect: (i32, i32, i32, i32),
+    /// The window this one belongs to, such as the main window of a popup or dialog.
+    pub owner: Option<isize>,
 }
 
 impl WindowInfo {
@@ -39,7 +41,8 @@ impl WindowInfo {
     pub fn summary(&self) -> String {
         let (x, y, w, h) = self.rect;
         let state = if self.minimized { " [minimized]".to_string() } else { format!(" at {x},{y} {w}x{h}") };
-        format!("0x{:X} {} \"{}\"{}", self.hwnd, self.process, self.title, state)
+        let popup = self.owner.map(|o| format!(" [popup of 0x{o:X}]")).unwrap_or_default();
+        format!("0x{:X} {} \"{}\"{}{}", self.hwnd, self.process, self.title, state, popup)
     }
 }
 
@@ -113,8 +116,11 @@ fn info(hwnd: HWND) -> Option<WindowInfo> {
         if title.trim().is_empty() {
             return None;
         }
+        let owner = GetWindow(hwnd, GW_OWNER).ok().filter(|o| !o.is_invalid() && IsWindowVisible(*o).as_bool());
+        // Tool windows are mostly hidden helpers, but one owned by a visible window is a real popup,
+        // such as a WinForms form shown with an owner and a tool-window border.
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if ex & WS_EX_TOOLWINDOW.0 != 0 {
+        if ex & WS_EX_TOOLWINDOW.0 != 0 && owner.is_none() {
             return None;
         }
         let minimized = IsIconic(hwnd).as_bool();
@@ -141,6 +147,7 @@ fn info(hwnd: HWND) -> Option<WindowInfo> {
             pid,
             minimized,
             rect: (r.left, r.top, w, h),
+            owner: owner.map(|o| o.0 as isize),
         })
     }
 }
