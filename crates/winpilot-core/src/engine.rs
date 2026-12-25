@@ -569,6 +569,16 @@ impl Ctx {
         if let Some(m) = page_missing {
             let _ = writeln!(out, "{m}");
         }
+        // VS Code (and other apps built on its editor) hides the code from UI Automation until its
+        // screen reader mode is on, and shows this text in the editor's place.
+        if let Some((i, _)) = snap.items.iter().enumerate().find(|(_, (_, t, _))| t.contains("\"The editor is not accessible at this time")) {
+            let _ = writeln!(
+                out,
+                "… e{} is a code editor that hides its text until screen reader mode is on; press_keys shift+alt+f1 in \
+                 this window turns it on (VS Code keeps it on), then read again",
+                i + 1
+            );
+        }
         let more = |pct: f64| match pct {
             p if p < 0.5 => "more below".to_string(),
             p if p > 99.5 => "more above".to_string(),
