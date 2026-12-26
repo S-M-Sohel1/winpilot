@@ -178,22 +178,26 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
 
 /// Where the user's pointer was before a [`PointerHold`] began, once a mouse action moved it.
 static HELD: std::sync::Mutex<Option<POINT>> = std::sync::Mutex::new(None);
-static HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How many [`PointerHold`]s are alive. Holds nest (`draw` inside `run_steps`); only the
+/// outermost one puts the pointer back, so an inner one ending doesn't close a hover menu that
+/// the next step still needs.
+static HOLDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// While alive, mouse actions leave the pointer where they end instead of putting it back after
 /// each one, so a menu that opens on hover (a colour palette, a flyout) stays open for the next
-/// click. Dropping it puts the pointer back where the user left it.
+/// click. Dropping the last one puts the pointer back where the user left it.
 pub struct PointerHold(());
 
 pub fn hold_pointer() -> PointerHold {
-    HOLDING.store(true, std::sync::atomic::Ordering::SeqCst);
+    HOLDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     PointerHold(())
 }
 
 impl Drop for PointerHold {
     fn drop(&mut self) {
-        HOLDING.store(false, std::sync::atomic::Ordering::SeqCst);
-        if let Some(p) = HELD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if HOLDS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1
+            && let Some(p) = HELD.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
             let _ = unsafe { SetCursorPos(p.x, p.y) };
         }
     }
@@ -204,7 +208,7 @@ impl Drop for PointerHold {
 fn pointer_home() -> Option<POINT> {
     let mut now = POINT::default();
     let known = unsafe { GetCursorPos(&mut now) }.is_ok();
-    if HOLDING.load(std::sync::atomic::Ordering::SeqCst) {
+    if HOLDS.load(std::sync::atomic::Ordering::SeqCst) > 0 {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() && known {
             *held = Some(now);
@@ -422,4 +426,18 @@ pub fn drag_path(points: &[(i32, i32)], drop: bool) -> Result<()> {
         let _ = unsafe { SetCursorPos(p.x, p.y) };
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_holds_keep_holding_until_the_outer_one_ends() {
+        let outer = hold_pointer();
+        drop(hold_pointer());
+        assert!(pointer_home().is_none(), "an inner hold ending must not end the outer one");
+        drop(outer);
+        assert_eq!(HOLDS.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 }
