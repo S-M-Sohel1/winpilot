@@ -4,6 +4,10 @@ Let AI agents see and control Windows apps. winpilot is a small, fast MCP server
 that reads windows through Windows UI Automation (the accessibility layer screen readers use)
 and acts on them: pressing buttons and menus by name, and typing.
 
+![Claude Code, on the left, asks winpilot to sketch a sunset; on the right, mountains, a sun, a house and a tree appear stroke by stroke on the AutoDraw canvas in Chrome](docs/demo.gif)
+
+*Claude Code sketching on AutoDraw through winpilot's `draw` tool. The real run took about a minute; this GIF is sped up 2-10x.*
+
 > **Warning:** winpilot controls your computer. An agent using it can click, type and press
 > buttons in any app you haven't blocked. Watch what it does, and use it at your own risk.
 
