@@ -28,7 +28,7 @@ desktop app (Phase 2) works with typed and spoken tasks.
 | `read_text` | The text shown in a window, read by Windows' built-in OCR, as phrases with ids like `t3`; for custom-drawn apps whose controls can't be read; works on covered windows |
 | `click` | Real mouse click on a control, on text found by OCR (`text`, or a `t` id), or on x,y from a screenshot; right and double clicks |
 | `drag` | Real mouse drag from a control or point to another, also into another window (move a calendar event, a file, a slider) |
-| `draw` | One stroke with the real mouse through a list of points (lines, curves, shapes on a canvas, a signature) |
+| `draw` | Strokes with the real mouse on a canvas: point lists, or circles, ellipses, arcs and smooth curves; up to 200 strokes in one call (sketches, diagrams, a signature) |
 | `scroll` | Scroll a list, page or document by steps, or jump `to` top, bottom, a percentage, or a control (`view`); says when nothing moved |
 | `open_app` | Open an app by Start-menu name (`Calculator`, `Microsoft Edge`) or program (`notepad.exe`) |
 | `close_window` | Close a window like its X button (the app may ask to save) |
