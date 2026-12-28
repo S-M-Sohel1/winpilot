@@ -6730,6 +6730,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows",
  "winpilot-core",
 ]
 

@@ -5,7 +5,7 @@ use crate::control::Control;
 use crate::uia::{self, Pressed};
 use crate::clipboard;
 use crate::win::{self, WindowInfo};
-use crate::{apps, background, capture, keys, input, log, marker, ocr, stop};
+use crate::{apps, background, capture, confirm, keys, input, log, marker, ocr, stop};
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -24,9 +24,9 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetWindowThreadProcessId, IDYES, IsWindow, MB_DEFBUTTON2, PostMessageW, WM_CLOSE, WindowFromPoint, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO, MessageBoxW,
+    GA_ROOT, GetAncestor, GetWindowThreadProcessId, IsWindow, PostMessageW, WM_CLOSE, WindowFromPoint,
 };
-use windows::core::{HSTRING, Interface};
+use windows::core::Interface;
 
 /// Which control to act on: an `id` from the last `read_window` of that window, or a `name`
 /// (exact match preferred, then partial), optionally narrowed by control type. For clicks also
@@ -431,16 +431,9 @@ impl Ctx {
         }
     }
 
+    /// Asks the user. Only their own mouse or keyboard can answer Yes.
     fn confirm(&self, message: &str) -> bool {
-        let r = unsafe {
-            MessageBoxW(
-                None,
-                &HSTRING::from(message),
-                &HSTRING::from("winpilot: allow this action?"),
-                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND | MB_SYSTEMMODAL,
-            )
-        };
-        r == IDYES
+        confirm::ask(message)
     }
 
     fn list_windows(&self, filter: Option<&str>) -> Result<String> {
@@ -1184,6 +1177,84 @@ impl Ctx {
         if ok { None } else { Some(format!("The user declined: {what} {label}. Don't retry unless they ask.")) }
     }
 
+    /// The control with the keyboard focus.
+    fn focused(&self) -> Option<(IUIAutomationElement, uia::Node)> {
+        let e = unsafe { self.auto.GetFocusedElement() }.ok()?;
+        let n = uia::node(&e).ok()?;
+        Some((e, n))
+    }
+
+    /// After a confirm popup: brings `w` back to the front and the focus back to `e`.
+    fn back_to(&self, w: &WindowInfo, e: Option<&IUIAutomationElement>) -> Result<()> {
+        self.front(w)?;
+        if let Some(e) = e {
+            self.focus(e).map_err(|err| anyhow!("couldn't put the focus back after asking the user, so no keys were sent: {err}"))?;
+        }
+        Ok(())
+    }
+
+    /// Before a key reaches the focused control, asks the user first when it would type into a
+    /// password field, or when Space or Enter would press a control with a confirm word (or Enter
+    /// a dialog's default button with one). `allowed` remembers what they allowed in this call.
+    /// Ok(Some(message)) = the user declined.
+    fn check_key(&self, w: &WindowInfo, c: &keys::Combo, allowed: &mut HashSet<String>) -> Result<Option<String>> {
+        let types = keys::types_text(c);
+        let activates = keys::activates(c);
+        if !types && !activates {
+            return Ok(None);
+        }
+        let Some((e, n)) = self.focused() else { return Ok(None) };
+        let kind = uia::type_name(n.ctype);
+        let label = format!("{kind} \"{}\"", n.name.trim());
+        let place = format!("in {} (\"{}\")", w.process, w.title);
+        // (what the user allows, the question, what to report if they decline)
+        let mut asks: Vec<(String, String, String)> = Vec::new();
+        if types && n.password && self.config.confirm_password_fields {
+            asks.push((
+                format!("password {label}"),
+                format!("An AI agent wants to type keys into a password field ({label}) {place}. Allow it?"),
+                "The user declined typing into the password field. Don't retry unless they ask.".into(),
+            ));
+        }
+        if activates && !is_text_field(&n)
+            && let Some(word) = self.config.risky_word(&n.name)
+        {
+            asks.push((
+                label.clone(),
+                format!("An AI agent wants to press {} on {label} {place}.\n\nThis matches the confirm word \"{word}\". Allow it?", c.name),
+                format!("The user declined: {} on {label}. Don't retry unless they ask.", c.name),
+            ));
+        }
+        if keys::is_enter(c) && kind != "Button"
+            && let Some(def) = win::default_button_text()
+            && let Some(word) = self.config.risky_word(&def)
+        {
+            let button = format!("Button \"{def}\"");
+            asks.push((
+                button.clone(),
+                format!("An AI agent wants to press {} {place}, which presses the default button {button}.\n\nThis matches the confirm word \"{word}\". Allow it?", c.name),
+                format!("The user declined: {} would press {button}. Don't retry unless they ask.", c.name),
+            ));
+        }
+        let mut asked = false;
+        for (what, question, declined) in asks {
+            if allowed.contains(&what) {
+                continue;
+            }
+            asked = true;
+            let ok = self.confirm(&question);
+            self.log("confirm", json!({ "window": w.summary(), "control": what, "keys": c.name, "allowed": ok }));
+            if !ok {
+                return Ok(Some(declined));
+            }
+            allowed.insert(what);
+        }
+        if asked {
+            self.back_to(w, Some(&e))?;
+        }
+        Ok(None)
+    }
+
     /// Outlines what's about to be used, if markers are on.
     fn mark(&self, rect: RECT, shape: marker::Shape) {
         marker::flash(rect, shape, self.config.marker_ms);
@@ -1211,26 +1282,31 @@ impl Ctx {
             self.cursor_to_end(&w, &u.element, u.filled.as_deref())?;
         }
         // Delete etc. in a text field is editing; elsewhere (a file list) it may destroy something.
-        let in_text = unsafe { self.auto.GetFocusedElement() }
-            .ok()
-            .and_then(|f| uia::node(&f).ok())
-            .is_some_and(|n| matches!(uia::type_name(n.ctype), "Edit" | "Document"));
-        if !in_text {
+        let start = self.focused();
+        let in_text = start.as_ref().is_some_and(|(_, n)| is_text_field(n));
+        if !in_text && combos.iter().any(|c| self.config.risky_word(&c.name).is_some()) {
             for c in &combos {
                 if let Some(msg) = self.confirm_risky(&w, &format!("the key {}", c.name), &c.name, "press") {
                     return Ok(msg);
                 }
             }
-            self.front(&w)?;
+            self.back_to(&w, start.as_ref().map(|(e, _)| e))?;
         }
         let gap = self.config.type_delay_ms.max(20);
+        let mut allowed = HashSet::new();
+        let mut sent = 0;
         for _ in 0..repeat {
             for c in &combos {
                 self.wait_for_free_keys()?;
                 if win::foreground_root() != w.hwnd {
                     bail!("focus moved to another window, so the keys stopped before {}", c.name);
                 }
+                if let Some(msg) = self.check_key(&w, c, &mut allowed)? {
+                    let before = if sent > 0 { format!(" The {sent} key(s) before it were sent.") } else { String::new() };
+                    return Ok(format!("{msg}{before}"));
+                }
                 keys::send(c, gap)?;
+                sent += 1;
             }
         }
         let names: Vec<&str> = combos.iter().map(|c| c.name.as_str()).collect();
@@ -1886,6 +1962,11 @@ fn explain(e: anyhow::Error) -> anyhow::Error {
 }
 
 /// The top-level window at a screen point.
+/// A field where keys type text, so Delete or Space there is editing.
+fn is_text_field(n: &uia::Node) -> bool {
+    matches!(uia::type_name(n.ctype), "Edit" | "Document")
+}
+
 fn root_at((x, y): (i32, i32)) -> isize {
     unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) }.0 as isize
 }

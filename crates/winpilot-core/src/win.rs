@@ -13,7 +13,8 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_CLICK, GWL_STYLE, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    BM_CLICK, DC_HASDEFID, DM_GETDEFID, GA_PARENT, GUITHREADINFO, GWL_STYLE, GetDlgItem, GetGUIThreadInfo, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WS_CHILD,
     BringWindowToTop, EnumChildWindows, EnumWindows, GA_ROOT, GW_HWNDPREV, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW,
     GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, SW_RESTORE, SWP_NOACTIVATE,
@@ -183,16 +184,26 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-/// Visible, titled top-level windows, front-most first; this process's own windows only if `include_own`.
+/// Whether a window belongs to another winpilot program (another agent's server, the desktop app)
+/// or is a winpilot confirm popup. They're never listed, so one agent can't answer or close
+/// another's popup, or change winpilot's settings.
+fn is_winpilot(w: &WindowInfo) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(w.handle(), &mut buf) } as usize;
+    norm_process(&w.process).starts_with("winpilot")
+        || w.title == crate::confirm::TITLE
+        || String::from_utf16_lossy(&buf[..n]) == crate::confirm::CLASS
+}
+
+/// Visible, titled top-level windows, front-most first. Never other winpilot programs' windows;
+/// this process's own windows only if `include_own`.
 pub fn list(include_own: bool) -> Vec<WindowInfo> {
     let mut out: Vec<WindowInfo> = Vec::new();
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut out as *mut _ as isize));
     }
-    if !include_own {
-        let me = std::process::id();
-        out.retain(|w| w.pid != me);
-    }
+    let me = std::process::id();
+    out.retain(|w| if w.pid == me { include_own } else { !is_winpilot(w) });
     out
 }
 
@@ -374,6 +385,40 @@ fn wait_front(hwnd: HWND) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     false
+}
+
+/// The caption of the default button of the classic dialog that has the keyboard focus. Enter
+/// presses that button even when the focus is on another control of the dialog.
+pub fn default_button_text() -> Option<String> {
+    unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let mut gti = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        GetGUIThreadInfo(thread, &mut gti).ok()?;
+        let mut h = gti.hwndFocus;
+        for _ in 0..32 {
+            if h.0.is_null() {
+                return None;
+            }
+            let mut buf = [0u16; 16];
+            let n = GetClassNameW(h, &mut buf) as usize;
+            if String::from_utf16_lossy(&buf[..n]) == "#32770" {
+                let mut r = 0usize;
+                let ok = SendMessageTimeoutW(h, DM_GETDEFID, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 300, Some(&mut r));
+                if ok.0 == 0 || ((r >> 16) & 0xFFFF) as u32 != DC_HASDEFID {
+                    return None;
+                }
+                let button = GetDlgItem(Some(h), (r & 0xFFFF) as i32).ok()?;
+                let mut text = [0u16; 256];
+                let n = GetWindowTextW(button, &mut text).max(0) as usize;
+                return Some(String::from_utf16_lossy(&text[..n]).replace('&', ""));
+            }
+            if (GetWindowLongW(h, GWL_STYLE) as u32 & WS_CHILD.0) == 0 {
+                return None;
+            }
+            h = GetAncestor(h, GA_PARENT);
+        }
+        None
+    }
 }
 
 /// Whether `h` is a classic push button with its own window (Win32 or WinForms), not a check box,

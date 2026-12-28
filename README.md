@@ -58,7 +58,15 @@ when something on their page is pressed; winpilot hands it straight back to the 
 
 - **Esc twice** (quickly, on your real keyboard) stops typing in progress and blocks actions for 5 seconds.
 - **Confirm popup:** pressing a control named Delete, Pay, Send or Submit (or a word starting
-  with them), or typing into a password field, shows a Yes/No popup first. Default is No.
+  with them), or typing into a password field, shows a Yes/No popup first. Default is No. This
+  includes Space or Enter on such a control, Enter that would press a dialog's default button with
+  such a name, and keys or a paste into a password field.
+- **Only you can say Yes:** the popup takes Yes only from your own mouse click, or from Tab to Yes
+  followed by Space or Enter. Clicks and keys sent by programs, including AI agents, are ignored.
+  It also ignores Yes for a moment after it appears, so a click meant for something else can't
+  land on it. No and closing the popup always work.
+- **Other winpilot windows:** winpilot never lists or acts on its own popups or other winpilot
+  programs, so one agent can't answer another agent's popup or change your settings.
 - **Held keys:** typing and clicks wait while you hold Ctrl, Alt, Shift or Win, so they can't turn into
   shortcuts. After 20 seconds the action fails instead.
 - **Markers:** before pressing, typing into or clicking a control, winpilot outlines it in orange
@@ -67,6 +75,15 @@ when something on their page is pressed; winpilot hands it straight back to the 
 - **Block list:** apps listed in `blocked_apps` can't be read or controlled. Empty by default.
 - **Action log:** every action is appended to `%LOCALAPPDATA%\winpilot\actions.log`.
 - Windows running as administrator can't be controlled from a normal process.
+
+What these don't cover:
+- Esc twice is a 5-second pause. An agent can try again after it.
+- Enter in a chat box can send a message without pressing a Send button, so there's no popup.
+  Shortcut keys (such as Alt+D for a Delete button) aren't checked either.
+- Programs that click or type for you, such as on-screen keyboards, voice control and some
+  remote-desktop apps, can't answer Yes. Use your own mouse or keyboard.
+- An agent that can run its own programs (for example through a shell tool) could edit the
+  settings file or tamper with winpilot itself. No popup can stop that.
 
 Settings live in `%APPDATA%\winpilot\config.toml`; see [config.example.toml](config.example.toml).
 
@@ -114,10 +131,16 @@ doesn't record anything.
 ```powershell
 cargo test --workspace                                        # unit tests
 cargo test -p winpilot-core -- --ignored --test-threads=1     # desktop tests
+cargo test -p winpilot-mcp --test attacks -- --ignored --test-threads=1 --skip the_users   # safety attacks
 ```
 
 The desktop tests open their own throwaway window and drive it with every action. They use the
 real keyboard and mouse for about 10 seconds, so don't type while they run.
+
+The safety attack tests drive real winpilot servers the way a hostile agent would. They try to
+answer the confirm popup, reach a blocked app, skip the popup and fake Esc twice; every attack must
+fail. The two `the_users_own_yes_works_*` tests check by hand that your own Yes still works, by
+mouse and by keyboard.
 
 ## Download
 

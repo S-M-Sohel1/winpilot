@@ -7,6 +7,7 @@ mod apps;
 mod background;
 mod capture;
 mod clipboard;
+mod confirm;
 pub mod config;
 mod control;
 mod engine;

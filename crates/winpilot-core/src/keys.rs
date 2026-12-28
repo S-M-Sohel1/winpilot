@@ -105,6 +105,26 @@ pub fn parse(spec: &str) -> Result<Vec<Combo>> {
     Ok(out)
 }
 
+/// Space or Enter: presses the focused button, or a dialog's default button.
+pub fn activates(c: &Combo) -> bool {
+    matches!(c.key, VK_SPACE | VK_RETURN) && !c.mods.iter().any(|m| matches!(*m, VK_MENU | VK_LWIN))
+}
+
+/// The Enter key, with or without modifiers.
+pub fn is_enter(c: &Combo) -> bool {
+    c.key == VK_RETURN
+}
+
+/// Puts text into the focused field: a character key (with or without Shift), or a paste.
+pub fn types_text(c: &Combo) -> bool {
+    let ctrl = c.mods.contains(&VK_CONTROL);
+    let other = c.mods.iter().any(|m| matches!(*m, VK_MENU | VK_LWIN));
+    let paste = (ctrl && c.key == VIRTUAL_KEY('V' as u16)) || (c.mods.contains(&VK_SHIFT) && c.key == VK_INSERT);
+    let k = c.key.0;
+    let character = matches!(k, 0x30..=0x39 | 0x41..=0x5A) || c.key == VK_SPACE || (0xBA..=0xE2).contains(&k);
+    paste || (character && !ctrl && !other)
+}
+
 fn is_extended(vk: VIRTUAL_KEY) -> bool {
     matches!(
         vk,
@@ -160,5 +180,18 @@ mod tests {
         assert!(parse("ctrl+").is_err());
         assert!(parse("hyper+x").is_err());
         assert!(parse("").is_err());
+    }
+
+    #[test]
+    fn sorts_keys_that_type_or_press() {
+        let k = |s: &str| parse(s).unwrap().remove(0);
+        for s in ["a", "shift+a", "7", "space", "ctrl+v", "shift+insert", ";"] {
+            assert!(types_text(&k(s)), "{s} types");
+        }
+        for s in ["tab", "enter", "ctrl+a", "alt+f4", "backspace", "left"] {
+            assert!(!types_text(&k(s)), "{s} doesn't type");
+        }
+        assert!(activates(&k("space")) && activates(&k("enter")) && activates(&k("ctrl+enter")));
+        assert!(!activates(&k("alt+enter")) && !activates(&k("tab")));
     }
 }
