@@ -119,6 +119,13 @@ cargo test -p winpilot-core -- --ignored --test-threads=1     # desktop tests
 The desktop tests open their own throwaway window and drive it with every action. They use the
 real keyboard and mouse for about 10 seconds, so don't type while they run.
 
+## Download
+
+Get `winpilot-mcp-<version>-windows-x64.zip` from [Releases](https://github.com/S-M-Sohel1/winpilot/releases),
+unzip it to a folder that stays put, and register `winpilot-mcp.exe` as in [Use with Claude Code](#use-with-claude-code)
+or [Use with opencode](#use-with-opencode). The exe isn't code-signed; if Windows blocks it, right-click the zip,
+choose Properties, tick Unblock, and unzip again. The desktop app isn't in a release yet; build it from source.
+
 ## Build
 
 Needs Rust (MSVC toolchain) and Visual Studio Build Tools with the C++ tools and a Windows SDK.

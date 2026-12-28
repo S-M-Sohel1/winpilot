@@ -4,7 +4,7 @@
 use rmcp::{
     ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig},
+    model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig},
     schemars, tool, tool_handler, tool_router,
 };
 use base64::Engine as _;
@@ -474,7 +474,9 @@ impl WinPilot {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for WinPilot {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("winpilot", env!("CARGO_PKG_VERSION")))
+            .with_instructions(
             "winpilot controls Windows apps. Typical flow: list_windows (or open_app), read_window, then press, \
              type_text or press_keys using ids from the read; use run_steps to do several actions in one call. Prefer read_window and press. When the controls \
              can't be read, read_text reads the window's text by OCR (click its t ids), or use screenshot and click with x,y. Read the window again after it changes. \
