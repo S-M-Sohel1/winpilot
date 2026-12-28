@@ -38,6 +38,8 @@
   - [x] File Explorer: open_app reuses the existing window (no new window or tab is guaranteed), now reported as such.
   - [x] Hand tests with the user: confirm popup (No blocks, Yes allows, both logged); Esc twice stops typing, blocks actions for 5 s, then works again.
   - [ ] 3-5 real tasks from Claude Code and opencode.
+    - Claude Code: Calculator + Notepad sum (3/3), AutoDraw sketches, a SketchUp Web model, the README demo.
+    - opencode: AutoDraw sketch (mountains, sun, house, tree) with DeepSeek V4.1 Flash, so it works with a non-Claude model (2026-12-28).
   - Note: screenshots use PrintWindow instead of windows-capture (no extra dependency, no yellow border, works for covered windows).
 
 ## Phase 2: Desktop GUI with voice

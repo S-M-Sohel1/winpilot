@@ -156,6 +156,19 @@ In `~/.config/opencode/opencode.json`:
 }
 ```
 
+## Other MCP clients
+
+winpilot is a standard MCP server over stdio, so other MCP clients should work too; so far it's tested with
+Claude Code and opencode. Register it with the full path to `winpilot-mcp.exe`. For Codex CLI, in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.winpilot]
+command = 'C:\path\to\winpilot-mcp.exe'
+```
+
+`screenshot` returns an image. With a client or model that can't read images from tool results, use
+`read_window` and `read_text`, which return text.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
